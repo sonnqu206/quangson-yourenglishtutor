@@ -7,6 +7,7 @@ import { CONFIG } from '../config.js';
 import { SupabaseService } from './supabaseService.js';
 
 let cachedApiKey = "";
+let cachedWorkingModel = "";
 
 export const GeminiService = {
   /**
@@ -14,6 +15,7 @@ export const GeminiService = {
    */
   setApiKey(apiKey) {
     cachedApiKey = String(apiKey || "").trim();
+    cachedWorkingModel = "";
     CONFIG.GEMINI.API_KEY = cachedApiKey;
   },
 
@@ -41,15 +43,39 @@ export const GeminiService = {
   },
 
   /**
-   * Helper to call Gemini API via REST endpoint or SDK
+   * Tự động dò model Gemini Flash hỗ trợ generateContent từ API ListModels nếu các model mặc định đều báo 404
+   */
+  async discoverAvailableModel(apiKey) {
+    try {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`);
+      if (!res.ok) return null;
+      const data = await res.json();
+      const models = (data?.models || []).filter(m =>
+        Array.isArray(m.supportedGenerationMethods) &&
+        m.supportedGenerationMethods.includes('generateContent') &&
+        /gemini/i.test(m.name || '')
+      );
+      if (models.length === 0) return null;
+      // Ưu tiên dòng Flash mới nhất (không lấy bản thinking/tts/image chuyên biệt)
+      const preferred =
+        models.find(m => /models\/gemini-[23].*flash(?!.*(image|tts|audio|live))/i.test(m.name)) ||
+        models.find(m => /flash/i.test(m.name)) ||
+        models[0];
+      return preferred ? preferred.name.replace(/^models\//, '') : null;
+    } catch (e) {
+      console.warn("Không thể tự dò danh sách model Gemini:", e);
+      return null;
+    }
+  },
+
+  /**
+   * Helper to call Gemini API via REST endpoint (with automatic fallback for retired models)
    */
   async generateContent(prompt, systemInstruction = "") {
     const apiKey = await this.getEffectiveApiKey();
     if (!apiKey || apiKey.length < 5) {
       throw new Error("Chưa cấu hình GEMINI_API_KEY trong Cài đặt hệ thống!");
     }
-
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`;
 
     const requestBody = {
       contents: [
@@ -63,7 +89,7 @@ export const GeminiService = {
         temperature: 0.2,
         topK: 40,
         topP: 0.95,
-        maxOutputTokens: 2048,
+        maxOutputTokens: 4096,
       }
     };
 
@@ -73,7 +99,8 @@ export const GeminiService = {
       };
     }
 
-    try {
+    const callModel = async (modelName) => {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`;
       const response = await fetch(url, {
         method: "POST",
         headers: {
@@ -84,20 +111,75 @@ export const GeminiService = {
 
       if (!response.ok) {
         const errorDetails = await response.text();
-        console.warn("Gemini API HTTP Error:", response.status, errorDetails);
-        throw new Error(`Gemini API returned status ${response.status}: ${errorDetails}`);
+        let parsedMsg = errorDetails;
+        try {
+          const parsed = JSON.parse(errorDetails);
+          if (parsed?.error?.message) parsedMsg = parsed.error.message;
+        } catch (e) {}
+        const err = new Error(`Gemini API (${modelName}) lỗi ${response.status}: ${parsedMsg}`);
+        err.status = response.status;
+        throw err;
       }
 
       const data = await response.json();
-      const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      const visibleParts = parts.filter(p => !p.thought);
+      const text = (visibleParts.length > 0 ? visibleParts : parts).map(p => p.text || "").join("").trim();
       if (!text) {
         throw new Error("Không nhận được phản hồi văn bản từ Gemini API");
       }
       return text;
-    } catch (err) {
-      console.error("Gemini API Call Failed:", err);
-      throw err;
+    };
+
+    const candidateModels = Array.from(new Set([
+      cachedWorkingModel,
+      CONFIG.GEMINI.MODEL,
+      ...(CONFIG.GEMINI.FALLBACK_MODELS || []),
+      "gemini-2.5-flash",
+      "gemini-2.5-flash-lite",
+      "gemini-2.0-flash",
+      "gemini-3.5-flash-lite"
+    ].filter(Boolean)));
+
+    let lastError = null;
+    for (const modelName of candidateModels) {
+      try {
+        const text = await callModel(modelName);
+        cachedWorkingModel = modelName;
+        CONFIG.GEMINI.MODEL = modelName;
+        return text;
+      } catch (err) {
+        lastError = err;
+        console.warn(`Gemini model "${modelName}" failed:`, err.message);
+        // Nếu model không tồn tại (404), tự động thử model dự phòng tiếp theo
+        if (err.status === 404) {
+          if (cachedWorkingModel === modelName) cachedWorkingModel = "";
+          continue;
+        }
+        // Lỗi khóa API / hết hạn mức / mạng: dừng và báo rõ cho người dùng
+        if (err.status === 429) {
+          throw new Error("Gemini API tạm hết hạn mức miễn phí (429). Vui lòng đợi 1 phút rồi thử lại hoặc kiểm tra quota trên Google AI Studio.");
+        }
+        if (err.status === 400 || err.status === 401 || err.status === 403) {
+          throw new Error(`API Key Gemini không hợp lệ hoặc bị giới hạn (${err.status}): ${err.message}`);
+        }
+        throw err;
+      }
     }
+
+    // Nếu toàn bộ danh sách mặc định đều trả 404, tự dò danh sách model khả dụng từ API Key hiện tại
+    if (lastError?.status === 404) {
+      const discovered = await this.discoverAvailableModel(apiKey);
+      if (discovered && !candidateModels.includes(discovered)) {
+        const text = await callModel(discovered);
+        cachedWorkingModel = discovered;
+        CONFIG.GEMINI.MODEL = discovered;
+        return text;
+      }
+    }
+
+    console.error("Gemini API Call Failed:", lastError);
+    throw lastError || new Error("Không thể kết nối tới Gemini API");
   },
 
   /**

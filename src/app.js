@@ -903,10 +903,6 @@ window.App = {
   // =========================================================================
 
   openImportVocabAIModal(prefilledClassId = null, prefilledLessonId = null) {
-    if (state.currentUser?.role === 'student') {
-      showToast("Chỉ giáo viên mới có quyền nhập từ vựng từ file!", "error");
-      return;
-    }
     const modal = document.getElementById('import-vocab-ai-modal');
     if (!modal) return;
 
@@ -1277,11 +1273,7 @@ window.App = {
   },
 
   async handleSaveImportedVocabToDatabase() {
-    if (state.currentUser?.role === 'student') {
-      showToast("Học sinh không có quyền lưu danh sách từ vựng vào lớp!", "error");
-      return;
-    }
-    const targetClassId = Number(document.getElementById('import-ai-target-class')?.value || 1);
+    const targetClassId = Number(document.getElementById('import-ai-target-class')?.value || this.getEffectiveClassId());
     const allowedClasses = this.getManagedClasses(state.currentUser);
     if (!allowedClasses.some(c => Number(c.id) === targetClassId)) {
       showToast("Bạn không có quyền nhập từ vựng vào lớp học này!", "error");
@@ -1768,8 +1760,8 @@ window.App = {
       this.finishFlashcardSession();
     }
 
-    // Role-based restrictions: Students cannot access accounts management or batch vocab editing
-    if (state.currentUser?.role === 'student' && (tabName === 'accounts' || tabName === 'table_input')) {
+    // Role-based restrictions: Students cannot access accounts management
+    if (state.currentUser?.role === 'student' && tabName === 'accounts') {
       showToast("Chỉ Quản trị viên và Giáo viên mới có quyền truy cập chức năng này!", "error");
       state.currentTab = 'dashboard';
       this.render();
@@ -1843,13 +1835,10 @@ window.App = {
   },
 
   openBatchTableModal(lessonId = null, classId = null) {
-    if (state.currentUser?.role === 'student') {
-      showToast("Chỉ giáo viên mới có quyền nhập từ vựng vào lớp học!", "error");
-      return;
-    }
-    if (classId) {
+    const allowedClasses = this.getManagedClasses(state.currentUser);
+    if (classId && allowedClasses.some(c => Number(c.id) === Number(classId))) {
       state.selectedClassId = Number(classId);
-    } else if (state.selectedClassDetailId) {
+    } else if (state.selectedClassDetailId && allowedClasses.some(c => Number(c.id) === Number(state.selectedClassDetailId))) {
       state.selectedClassId = Number(state.selectedClassDetailId);
     }
 
@@ -1943,10 +1932,7 @@ window.App = {
 
   // Điều khiển bàn phím chuẩn Excel (Enter, ArrowDown, ArrowUp, ArrowLeft, ArrowRight, Tab)
   handleBatchTableKeyNav(e, rowIndex, colIndex) {
-    const isStudent = state.currentUser?.role === 'student';
-    const targetClassId = isStudent 
-      ? Number(state.currentUser.class_id || 1) 
-      : (Number(document.getElementById('table-input-class')?.value) || Number(state.selectedClassDetailId) || Number(state.selectedClassId) || 1);
+    const targetClassId = Number(document.getElementById('table-input-class')?.value) || this.getEffectiveClassId();
     const isHUST = this.isHUSTClass(targetClassId);
     const totalRows = state.batchTableRows.length;
     const totalCols = isHUST ? 4 : 2;
@@ -2277,10 +2263,7 @@ window.App = {
       return;
     }
 
-    const isStudent = state.currentUser?.role === 'student';
-    const targetClassId = isStudent 
-      ? Number(state.currentUser.class_id || 1) 
-      : (Number(document.getElementById('table-input-class')?.value) || Number(state.selectedClassDetailId) || Number(state.selectedClassId) || 1);
+    const targetClassId = Number(document.getElementById('table-input-class')?.value) || this.getEffectiveClassId();
     const isHUST = this.isHUSTClass(targetClassId);
 
     const rawRows = this.parseClipboardTextToRows(text);
@@ -2367,10 +2350,6 @@ window.App = {
   },
 
   async saveBatchTableToSupabase() {
-    if (state.currentUser?.role === 'student') {
-      showToast("Chỉ giáo viên mới có quyền lưu từ vựng vào lớp học!", "error");
-      return;
-    }
     const classId = Number(document.getElementById('table-input-class')?.value) || this.getEffectiveClassId();
     const allowedClasses = this.getManagedClasses(state.currentUser);
     if (!allowedClasses.some(c => Number(c.id) === classId)) {
@@ -2586,10 +2565,6 @@ window.App = {
 
   openCreateLessonModal(targetClassId = null) {
     try {
-      if (state.currentUser?.role === 'student') {
-        showToast("Chỉ giáo viên mới có quyền tạo bài học mới!", "error");
-        return;
-      }
       const modal = document.getElementById('create-lesson-modal');
       if (!modal) {
         showToast("Không tìm thấy giao diện tạo bài học!", "error");
@@ -2604,7 +2579,7 @@ window.App = {
       }
 
       if (classSelect) {
-        classSelect.disabled = false;
+        classSelect.disabled = allowedClasses.length <= 1;
         classSelect.innerHTML = allowedClasses.map(c => 
           `<option value="${c.id}" ${Number(c.id) === effectiveClassId ? 'selected' : ''}>${escapeHtml(c.name)}</option>`
         ).join('');
@@ -2626,10 +2601,6 @@ window.App = {
   async handleCreateLesson(e) {
     try {
       e.preventDefault();
-      if (state.currentUser?.role === 'student') {
-        showToast("Chỉ giáo viên mới có quyền tạo bài học mới!", "error");
-        return;
-      }
       const classSelect = document.getElementById('modal-lesson-class');
       const classId = Number(classSelect?.value || state.selectedClassDetailId || this.getEffectiveClassId());
       const allowedClasses = this.getManagedClasses(state.currentUser);
@@ -2664,6 +2635,12 @@ window.App = {
   async deleteLesson(id) {
     if (state.currentUser?.role === 'student') {
       showToast("Học sinh không có quyền xóa bài học!", "warning");
+      return;
+    }
+    const targetLesson = state.lessons.find(l => Number(l.id) === Number(id));
+    const allowedClasses = this.getManagedClasses(state.currentUser);
+    if (targetLesson && !allowedClasses.some(c => Number(c.id) === Number(targetLesson.class_id))) {
+      showToast("Bạn không có quyền xóa bài học của lớp này!", "error");
       return;
     }
     if (!confirm("Bạn có chắc chắn muốn xóa bài học này?")) return;
@@ -2958,53 +2935,36 @@ window.App = {
   // =========================================================================
 
   openCreateVocabularyModal(preselectedLessonId = null, preselectedClassId = null) {
-    if (state.currentUser?.role === 'student') {
-      showToast("Chỉ giáo viên mới có quyền thêm từ vựng vào lớp học!", "error");
-      return;
-    }
-    const isStudent = false;
-    const isAssistant = state.currentUser?.role === 'assistant_teacher';
     const allowedClasses = this.getManagedClasses(state.currentUser);
 
     let targetClassId = null;
     if (preselectedLessonId) {
-      const targetLesson = state.lessons.find(l => l.id === Number(preselectedLessonId));
+      const targetLesson = state.lessons.find(l => Number(l.id) === Number(preselectedLessonId));
       if (targetLesson) targetClassId = Number(targetLesson.class_id);
     }
     if (!targetClassId && preselectedClassId) {
       targetClassId = Number(preselectedClassId);
     }
     if (!targetClassId) {
-      targetClassId = Number(state.selectedClassDetailId || state.selectedClassId || state.currentUser?.class_id || (state.classes[0]?.id || 1));
+      targetClassId = Number(state.selectedClassDetailId || this.getEffectiveClassId());
     }
-    if (isStudent) {
-      targetClassId = Number(state.currentUser?.class_id || targetClassId);
+    if (!allowedClasses.some(c => Number(c.id) === targetClassId) && allowedClasses.length > 0) {
+      targetClassId = Number(allowedClasses[0].id);
     }
 
     const classLessons = state.lessons.filter(l => Number(l.class_id) === Number(targetClassId));
 
     const classSelect = document.getElementById('input-vocab-class');
     if (classSelect) {
-      if (isStudent) {
-        const userClass = state.classes.find(c => c.id === targetClassId) || state.classes[0];
-        classSelect.innerHTML = `<option value="${targetClassId}">${userClass ? userClass.name : 'Lớp của bạn'}</option>`;
-        classSelect.disabled = true;
-      } else if (isAssistant) {
-        if (allowedClasses.length > 1) {
-          classSelect.disabled = false;
-          classSelect.innerHTML = allowedClasses.map(c => 
-            `<option value="${c.id}" ${c.id === targetClassId ? 'selected' : ''}>${c.name}</option>`
-          ).join('');
-        } else {
-          const userClass = allowedClasses[0] || state.classes.find(c => c.id === targetClassId) || state.classes[0];
-          classSelect.innerHTML = `<option value="${userClass.id}">${userClass.name}</option>`;
-          classSelect.disabled = true;
-        }
-      } else {
+      if (allowedClasses.length > 1) {
         classSelect.disabled = false;
-        classSelect.innerHTML = state.classes.map(c => 
-          `<option value="${c.id}" ${c.id === targetClassId ? 'selected' : ''}>${c.name}</option>`
+        classSelect.innerHTML = allowedClasses.map(c => 
+          `<option value="${c.id}" ${Number(c.id) === targetClassId ? 'selected' : ''}>${escapeHtml(c.name)}</option>`
         ).join('');
+      } else {
+        const userClass = allowedClasses[0] || state.classes.find(c => Number(c.id) === targetClassId) || state.classes[0];
+        classSelect.innerHTML = `<option value="${userClass ? userClass.id : targetClassId}">${escapeHtml(userClass ? userClass.name : 'Lớp của bạn')}</option>`;
+        classSelect.disabled = true;
       }
     }
 
@@ -3144,10 +3104,6 @@ window.App = {
 
   async handleCreateSingleVocabulary(e) {
     e.preventDefault();
-    if (state.currentUser?.role === 'student') {
-      showToast("Chỉ giáo viên mới có quyền thêm từ vựng vào lớp học!", "error");
-      return;
-    }
     const classId = Number(document.getElementById('input-vocab-class')?.value || state.selectedClassDetailId || this.getEffectiveClassId());
     const allowedClasses = this.getManagedClasses(state.currentUser);
     if (!allowedClasses.some(c => Number(c.id) === classId)) {
@@ -3209,13 +3165,14 @@ window.App = {
   },
 
   openEditVocabularyModal(vocabId) {
-    if (state.currentUser?.role === 'student') {
-      showToast("Chỉ giáo viên mới có quyền chỉnh sửa từ vựng!", "error");
-      return;
-    }
     const item = state.vocabulary.find(v => Number(v.id) === Number(vocabId));
     if (!item) {
       showToast("Không tìm thấy từ vựng này!", "error");
+      return;
+    }
+    const allowedClasses = this.getManagedClasses(state.currentUser);
+    if (!allowedClasses.some(c => Number(c.id) === Number(item.class_id))) {
+      showToast("Bạn không có quyền chỉnh sửa từ vựng của lớp học này!", "error");
       return;
     }
 
@@ -3330,10 +3287,6 @@ window.App = {
 
   async handleSaveEditVocabulary(e) {
     e.preventDefault();
-    if (state.currentUser?.role === 'student') {
-      showToast("Chỉ giáo viên mới có quyền chỉnh sửa từ vựng!", "error");
-      return;
-    }
     const id = Number(document.getElementById('input-edit-vocab-id')?.value);
     const lessonVal = document.getElementById('input-edit-vocab-lesson')?.value;
     const lessonId = (lessonVal && !isNaN(Number(lessonVal))) ? Number(lessonVal) : null;
@@ -3351,6 +3304,11 @@ window.App = {
     }
 
     const currentItem = state.vocabulary.find(v => Number(v.id) === Number(id));
+    const allowedClasses = this.getManagedClasses(state.currentUser);
+    if (currentItem && !allowedClasses.some(c => Number(c.id) === Number(currentItem.class_id))) {
+      showToast("Bạn không có quyền chỉnh sửa từ vựng của lớp học này!", "error");
+      return;
+    }
     const targetClass = state.classes.find(c => Number(c.id) === Number(currentItem?.class_id));
     const isHUSTOrChild = Boolean(targetClass && (targetClass.category === 'HUST' || targetClass.category === 'HUST_CHILD' || targetClass.id === 11 || targetClass.parent_id === 11));
 
@@ -3401,11 +3359,12 @@ window.App = {
   },
 
   async deleteVocabulary(id, word = null) {
-    if (state.currentUser?.role === 'student') {
-      showToast("Chỉ giáo viên mới có quyền xóa từ vựng!", "error");
+    const found = state.vocabulary.find(v => Number(v.id) === Number(id));
+    const allowedClasses = this.getManagedClasses(state.currentUser);
+    if (found && !allowedClasses.some(c => Number(c.id) === Number(found.class_id))) {
+      showToast("Bạn không có quyền xóa từ vựng của lớp học này!", "error");
       return;
     }
-    const found = state.vocabulary.find(v => Number(v.id) === Number(id));
     const displayWord = word || found?.word || `#${id}`;
     if (!confirm(`Bạn có chắc chắn muốn xóa từ "${displayWord}" khỏi lớp học này?`)) return;
     try {
@@ -4814,9 +4773,6 @@ window.App = {
 
   // 2. Batch Vocabulary Input Table View (Quantity Selector & Excel-Style Keyboard Navigation)
   renderTableInputView() {
-    if (state.currentUser?.role === 'student') {
-      return this.renderDashboardView();
-    }
     const targetClassId = this.getEffectiveClassId();
     const activeClass = state.classes.find(c => Number(c.id) === targetClassId) || state.classes[0] || { name: "Lớp học" };
     const isHUST = this.isHUSTClass(targetClassId);
@@ -5301,14 +5257,12 @@ window.App = {
                 <span class="material-symbols-outlined text-sm">arrow_back</span> Về Lớp Cha (HUST)
               </button>
             ` : ''}
-            ${isTeacher ? `
-              <button onclick="App.openCreateLessonModal(${targetClassId})" class="bg-primary text-on-primary font-bold text-xs px-4 py-2.5 rounded-xl btn-press flex items-center gap-1.5 shadow-sm hover-lift">
-                <span class="material-symbols-outlined text-sm">add</span> Thêm Bài Học
-              </button>
-              <button onclick="App.openImportVocabAIModal(${targetClassId})" class="bg-primary-container text-on-primary-container px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift shadow-sm">
-                <span class="material-symbols-outlined text-sm">smart_toy</span> Nhập File AI (PDF/Excel)
-              </button>
-            ` : ''}
+            <button onclick="App.openCreateLessonModal(${targetClassId})" class="bg-primary text-on-primary font-bold text-xs px-4 py-2.5 rounded-xl btn-press flex items-center gap-1.5 shadow-sm hover-lift">
+              <span class="material-symbols-outlined text-sm">add</span> Thêm Bài Học
+            </button>
+            <button onclick="App.openImportVocabAIModal(${targetClassId})" class="bg-primary-container text-on-primary-container px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift shadow-sm">
+              <span class="material-symbols-outlined text-sm">smart_toy</span> Nhập File AI (PDF/Excel)
+            </button>
             <button onclick="App.openMultiLessonQuizModal(${targetClassId})" class="bg-gradient-to-r from-secondary to-secondary-container text-on-secondary px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift shadow-sm">
               <span class="material-symbols-outlined text-sm">checklist</span> Thi Nhiều Bài Học
             </button>
@@ -5365,17 +5319,15 @@ window.App = {
                 <button onclick="App.openMultiLessonQuizModal(${targetClassId})" class="bg-gradient-to-r from-secondary to-secondary-container text-on-secondary px-3.5 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift shadow-sm">
                   <span class="material-symbols-outlined text-sm">checklist</span> Thi Nhiều Unit
                 </button>
-                ${isTeacher ? `
-                  <button onclick="App.openCreateLessonModal(${targetClassId})" class="bg-primary text-on-primary px-4 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift shadow-sm">
-                    <span class="material-symbols-outlined text-sm">add</span> Thêm Bài Học Mới
-                  </button>
-                  <button onclick="App.openCreateVocabularyModal(null, ${targetClassId})" class="bg-secondary-container text-on-secondary-container px-3.5 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift">
-                    <span class="material-symbols-outlined text-sm">add_circle</span> Thêm 1 Từ
-                  </button>
-                  <button onclick="App.openBatchTableModal(null, ${targetClassId})" class="bg-surface-container text-primary px-3.5 py-2 rounded-xl font-bold text-xs border border-primary/30 flex items-center gap-1.5 hover:bg-surface-container-high">
-                    <span class="material-symbols-outlined text-sm">table_rows</span> Bảng Nhập Từ Hàng Loạt
-                  </button>
-                ` : ''}
+                <button onclick="App.openCreateLessonModal(${targetClassId})" class="bg-primary text-on-primary px-4 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift shadow-sm">
+                  <span class="material-symbols-outlined text-sm">add</span> Thêm Bài Học Mới
+                </button>
+                <button onclick="App.openCreateVocabularyModal(null, ${targetClassId})" class="bg-secondary-container text-on-secondary-container px-3.5 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift">
+                  <span class="material-symbols-outlined text-sm">add_circle</span> Thêm 1 Từ
+                </button>
+                <button onclick="App.openBatchTableModal(null, ${targetClassId})" class="bg-surface-container text-primary px-3.5 py-2 rounded-xl font-bold text-xs border border-primary/30 flex items-center gap-1.5 hover:bg-surface-container-high">
+                  <span class="material-symbols-outlined text-sm">table_rows</span> Bảng Nhập Từ Hàng Loạt
+                </button>
               </div>
             </div>
 
@@ -5400,14 +5352,12 @@ window.App = {
                         <span>Xem toàn bộ từ vựng (${count})</span>
                       </button>
                       <div class="flex items-center gap-1.5 pt-2 border-t border-outline-variant/30 flex-wrap">
-                        ${isTeacher ? `
-                          <button onclick="App.openCreateVocabularyModal(${l.id}, ${targetClassId})" class="p-2 bg-surface-container text-primary rounded-lg font-bold text-xs hover:bg-primary hover:text-on-primary transition-colors" title="Thêm 1 từ vào Unit này">
-                            <span class="material-symbols-outlined text-sm">add</span>
-                          </button>
-                          <button onclick="App.openBatchTableModal(${l.id}, ${targetClassId})" class="p-2 bg-surface-container text-primary rounded-lg font-bold text-xs hover:bg-primary hover:text-on-primary transition-colors" title="Nhập bảng nhiều từ vào Unit này">
-                            <span class="material-symbols-outlined text-sm">table_rows</span>
-                          </button>
-                        ` : ''}
+                        <button onclick="App.openCreateVocabularyModal(${l.id}, ${targetClassId})" class="p-2 bg-surface-container text-primary rounded-lg font-bold text-xs hover:bg-primary hover:text-on-primary transition-colors" title="Thêm 1 từ vào Unit này">
+                          <span class="material-symbols-outlined text-sm">add</span>
+                        </button>
+                        <button onclick="App.openBatchTableModal(${l.id}, ${targetClassId})" class="p-2 bg-surface-container text-primary rounded-lg font-bold text-xs hover:bg-primary hover:text-on-primary transition-colors" title="Nhập bảng nhiều từ vào Unit này">
+                          <span class="material-symbols-outlined text-sm">table_rows</span>
+                        </button>
                         <button onclick="App.startLessonFlashcard(${l.id})" class="flex-1 bg-surface-container-lowest text-primary py-2 rounded-lg font-bold text-xs border border-primary/20 hover:bg-primary hover:text-on-primary transition-colors text-center flex items-center justify-center gap-1">
                           <span class="material-symbols-outlined text-sm">style</span> Luyện thẻ
                         </button>
@@ -5426,11 +5376,9 @@ window.App = {
               }).join('') : `
                 <div class="col-span-full p-8 text-center bg-surface-container-lowest rounded-2xl border border-outline-variant/30">
                   <p class="text-outline font-semibold">Chưa có bài học nào trong lớp này.</p>
-                  ${isTeacher ? `
-                    <button onclick="App.openCreateLessonModal(${targetClassId})" class="mt-3 bg-primary text-on-primary px-4 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 btn-press hover-lift shadow-sm">
-                      <span class="material-symbols-outlined text-sm">add</span> Thêm Bài Học Đầu Tiên
-                    </button>
-                  ` : ''}
+                  <button onclick="App.openCreateLessonModal(${targetClassId})" class="mt-3 bg-primary text-on-primary px-4 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 btn-press hover-lift shadow-sm">
+                    <span class="material-symbols-outlined text-sm">add</span> Thêm Bài Học Đầu Tiên
+                  </button>
                 </div>
               `}
             </div>
@@ -5446,20 +5394,18 @@ window.App = {
                 <p class="text-xs text-on-surface-variant">Tra cứu và quản lý toàn bộ từ vựng của lớp.</p>
               </div>
               <div class="flex items-center gap-2 flex-wrap">
-                ${isTeacher ? `
-                  <button onclick="App.openCreateLessonModal(${targetClassId})" class="bg-surface-container hover:bg-surface-container-high text-on-surface px-3.5 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-colors border border-outline-variant/30">
-                    <span class="material-symbols-outlined text-sm">add</span> Thêm Bài Học
-                  </button>
-                  <button onclick="App.openImportVocabAIModal(${targetClassId})" class="bg-primary text-on-primary px-4 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift">
-                    <span class="material-symbols-outlined text-sm">smart_toy</span> Nhập Từ Bằng AI (PDF/Excel)
-                  </button>
-                  <button onclick="App.openCreateVocabularyModal(null, ${targetClassId})" class="bg-secondary-container text-on-secondary-container px-3.5 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift">
-                    <span class="material-symbols-outlined text-sm">add_circle</span> Thêm 1 Từ
-                  </button>
-                  <button onclick="App.openBatchTableModal(null, ${targetClassId})" class="bg-primary-container text-on-primary-container px-4 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift">
-                    <span class="material-symbols-outlined text-sm">table_rows</span> Thêm Dạng Bảng
-                  </button>
-                ` : ''}
+                <button onclick="App.openCreateLessonModal(${targetClassId})" class="bg-surface-container hover:bg-surface-container-high text-on-surface px-3.5 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-colors border border-outline-variant/30">
+                  <span class="material-symbols-outlined text-sm">add</span> Thêm Bài Học
+                </button>
+                <button onclick="App.openImportVocabAIModal(${targetClassId})" class="bg-primary text-on-primary px-4 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift">
+                  <span class="material-symbols-outlined text-sm">smart_toy</span> Nhập Từ Bằng AI (PDF/Excel)
+                </button>
+                <button onclick="App.openCreateVocabularyModal(null, ${targetClassId})" class="bg-secondary-container text-on-secondary-container px-3.5 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift">
+                  <span class="material-symbols-outlined text-sm">add_circle</span> Thêm 1 Từ
+                </button>
+                <button onclick="App.openBatchTableModal(null, ${targetClassId})" class="bg-primary-container text-on-primary-container px-4 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift">
+                  <span class="material-symbols-outlined text-sm">table_rows</span> Thêm Dạng Bảng
+                </button>
                 <button onclick="App.exportClassVocabulary(${targetClassId})" class="bg-surface-container text-on-surface px-3.5 py-2 rounded-xl font-bold text-xs border border-outline-variant/40 flex items-center gap-1 hover:bg-surface-container-high">
                   <span class="material-symbols-outlined text-sm">download</span> Xuất Excel
                 </button>
@@ -5536,20 +5482,17 @@ window.App = {
                         ${item.example ? `<p class="text-xs italic text-on-surface-variant mb-3">"${escapeHtml(item.example)}"</p>` : ''}
                       </div>
 
-                      <div class="flex items-center justify-between pt-3 border-t border-outline-variant/30 text-xs">
-                        <span class="text-outline text-[11px] truncate max-w-[180px]" title="${escapeHtml(lessonLabel)}">${escapeHtml(lessonLabel)}</span>
-                        ${isTeacher ? `
-                          <div class="flex items-center gap-1 shrink-0">
-                            <button onclick="App.openEditVocabularyModal(${item.id})" class="p-1.5 text-outline hover:text-primary rounded-lg hover:bg-surface-container" title="Sửa từ">
-                              <span class="material-symbols-outlined text-base">edit</span>
-                            </button>
-                            <button onclick="App.deleteVocabulary(${item.id}, '${safeWordJs}')" class="p-1.5 text-outline hover:text-error rounded-lg hover:bg-error-container/20" title="Xóa từ">
-                              <span class="material-symbols-outlined text-base">delete</span>
-                            </button>
-                          </div>
-                        ` : `
-                          ${state.knownWords.has(item.id) ? '<span class="text-[11px] font-bold text-green-700 bg-green-100 px-2 py-0.5 rounded-full">✓ Đã thuộc</span>' : ''}
-                        `}
+                      <div class="flex items-center justify-between pt-3 border-t border-outline-variant/30 text-xs gap-2">
+                        <span class="text-outline text-[11px] truncate max-w-[140px]" title="${escapeHtml(lessonLabel)}">${escapeHtml(lessonLabel)}</span>
+                        <div class="flex items-center gap-1.5 shrink-0">
+                          ${state.knownWords.has(item.id) ? '<span class="text-[10px] font-bold text-green-700 bg-green-100 px-2 py-0.5 rounded-full">✓ Đã thuộc</span>' : ''}
+                          <button onclick="App.openEditVocabularyModal(${item.id})" class="p-1.5 text-outline hover:text-primary rounded-lg hover:bg-surface-container" title="Sửa từ">
+                            <span class="material-symbols-outlined text-base">edit</span>
+                          </button>
+                          <button onclick="App.deleteVocabulary(${item.id}, '${safeWordJs}')" class="p-1.5 text-outline hover:text-error rounded-lg hover:bg-error-container/20" title="Xóa từ">
+                            <span class="material-symbols-outlined text-base">delete</span>
+                          </button>
+                        </div>
                       </div>
                     </div>
                   `;
@@ -5997,11 +5940,9 @@ window.App = {
                         <span class="material-symbols-outlined text-base">${isStudent ? 'auto_stories' : 'login'}</span> ${isStudent ? 'Vào Học Lớp Nhỏ' : 'Vào Quản Lý Lớp Nhỏ'}
                       </button>
                       <div class="flex items-center gap-2">
-                        ${isTeacher ? `
-                          <button onclick="App.openCreateLessonModal(${child.id})" class="flex-1 bg-surface-container hover:bg-surface-container-high text-primary font-bold text-xs py-2 rounded-xl flex items-center justify-center gap-1 transition-colors border border-outline-variant/30 hover-lift">
-                            <span class="material-symbols-outlined text-sm">add</span> Thêm Bài Học
-                          </button>
-                        ` : ''}
+                        <button onclick="App.openCreateLessonModal(${child.id})" class="flex-1 bg-surface-container hover:bg-surface-container-high text-primary font-bold text-xs py-2 rounded-xl flex items-center justify-center gap-1 transition-colors border border-outline-variant/30 hover-lift">
+                          <span class="material-symbols-outlined text-sm">add</span> Thêm Bài Học
+                        </button>
                         <button onclick="App.openClassDetail(${child.id}, 'vocabulary')" class="flex-1 bg-surface-container hover:bg-surface-container-high text-on-surface font-bold text-xs py-2 rounded-xl flex items-center justify-center gap-1 transition-colors border border-outline-variant/30">
                           <span class="material-symbols-outlined text-sm">menu_book</span> Kho Từ (${childVocab.length})
                         </button>
@@ -6037,7 +5978,7 @@ window.App = {
   // 4. Lessons View (Admin, Teacher & Student)
   renderLessonsView() {
     const isStudent = state.currentUser?.role === 'student';
-    const canEdit = !isStudent;
+    const canDeleteLesson = !isStudent;
     const targetClassId = this.getEffectiveClassId();
     const activeClass = state.classes.find(c => Number(c.id) === targetClassId) || state.classes[0] || { name: "Lớp học" };
     const classLessons = state.lessons.filter(l => Number(l.class_id) === targetClassId);
@@ -6057,14 +5998,12 @@ window.App = {
             <button onclick="App.openMultiLessonQuizModal(${targetClassId})" class="bg-gradient-to-r from-secondary to-secondary-container text-on-secondary px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift shadow-sm">
               <span class="material-symbols-outlined text-sm">checklist</span> 🎯 Thi Nhiều Bài Học
             </button>
-            ${canEdit ? `
-              <button onclick="App.openCreateVocabularyModal(null, ${targetClassId})" class="bg-secondary-container text-on-secondary-container px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift shadow-sm">
-                <span class="material-symbols-outlined text-sm">add_circle</span> + Thêm Từ Vựng
-              </button>
-              <button onclick="App.openCreateLessonModal(${targetClassId})" class="bg-primary text-on-primary px-5 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift shadow-sm">
-                <span class="material-symbols-outlined text-sm">add</span> + Thêm Bài Học Mới
-              </button>
-            ` : ''}
+            <button onclick="App.openCreateVocabularyModal(null, ${targetClassId})" class="bg-secondary-container text-on-secondary-container px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift shadow-sm">
+              <span class="material-symbols-outlined text-sm">add_circle</span> + Thêm Từ Vựng
+            </button>
+            <button onclick="App.openCreateLessonModal(${targetClassId})" class="bg-primary text-on-primary px-5 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift shadow-sm">
+              <span class="material-symbols-outlined text-sm">add</span> + Thêm Bài Học Mới
+            </button>
           </div>
         </div>
 
@@ -6089,11 +6028,9 @@ window.App = {
                     <span>Xem toàn bộ từ vựng (${vocab.length})</span>
                   </button>
                   <div class="flex items-center gap-1.5 pt-2 border-t border-outline-variant/30 flex-wrap">
-                    ${canEdit ? `
-                      <button onclick="App.openCreateVocabularyModal(${l.id}, ${targetClassId})" class="p-2 bg-surface-container text-primary font-bold text-xs rounded-xl hover:bg-primary hover:text-on-primary transition-colors" title="Thêm từ vào Unit này">
-                        <span class="material-symbols-outlined text-base">add</span>
-                      </button>
-                    ` : ''}
+                    <button onclick="App.openCreateVocabularyModal(${l.id}, ${targetClassId})" class="p-2 bg-surface-container text-primary font-bold text-xs rounded-xl hover:bg-primary hover:text-on-primary transition-colors" title="Thêm từ vào Unit này">
+                      <span class="material-symbols-outlined text-base">add</span>
+                    </button>
                     <button onclick="App.startLessonFlashcard(${l.id})" class="flex-1 bg-surface-container text-primary font-bold text-xs py-2.5 rounded-xl hover:bg-primary hover:text-on-primary transition-colors text-center flex items-center justify-center gap-1">
                       <span class="material-symbols-outlined text-sm">style</span> Luyện thẻ
                     </button>
@@ -6103,7 +6040,7 @@ window.App = {
                     <button onclick="App.startNewQuiz(${l.id})" class="flex-1 bg-primary text-on-primary font-bold text-xs py-2.5 rounded-xl hover:bg-primary-container transition-colors text-center">
                       Thi thử
                     </button>
-                    ${canEdit ? `
+                    ${canDeleteLesson ? `
                       <button onclick="App.deleteLesson(${l.id})" class="p-2 text-outline hover:text-error rounded-xl hover:bg-error-container/20 transition-colors" title="Xóa bài học">
                         <span class="material-symbols-outlined text-base">delete</span>
                       </button>
@@ -6116,11 +6053,9 @@ window.App = {
             <div class="col-span-full py-16 bg-surface-container-lowest rounded-2xl border border-outline-variant/30 text-center flex flex-col items-center justify-center">
               <span class="material-symbols-outlined text-5xl text-outline mb-2">menu_book</span>
               <p class="font-headline-md text-base font-bold text-on-surface">Chưa có bài học nào trong lớp này</p>
-              ${canEdit ? `
-                <button onclick="App.openCreateLessonModal(${targetClassId})" class="mt-3 bg-primary text-on-primary px-5 py-2.5 rounded-xl font-bold text-xs btn-press">
-                  + Tạo Bài Học Đầu Tiên
-                </button>
-              ` : '<p class="text-xs text-outline mt-1">Giáo viên chưa thêm bài học vào lớp của em.</p>'}
+              <button onclick="App.openCreateLessonModal(${targetClassId})" class="mt-3 bg-primary text-on-primary px-5 py-2.5 rounded-xl font-bold text-xs btn-press">
+                + Tạo Bài Học Đầu Tiên
+              </button>
             </div>
           `}
         </div>
@@ -6131,7 +6066,6 @@ window.App = {
   // 5. Vocabulary Inventory View (Class-Scoped for Student)
   renderVocabularyView() {
     const isStudent = state.currentUser?.role === 'student';
-    const canEdit = !isStudent;
     const targetClassId = this.getEffectiveClassId();
     const activeClass = state.classes.find(c => Number(c.id) === targetClassId) || state.classes[0] || { name: "Lớp học" };
     const managedClasses = this.getManagedClasses(state.currentUser);
@@ -6172,14 +6106,12 @@ window.App = {
             <button onclick="App.startLessonFlashcard(App.state.selectedLessonId)" class="bg-secondary-container text-on-secondary-container px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift shadow-sm">
               <span class="material-symbols-outlined text-sm">style</span> Luyện Flashcard
             </button>
-            ${canEdit ? `
-              <button onclick="App.openCreateVocabularyModal(null, ${targetClassId})" class="bg-primary text-on-primary px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift shadow-sm">
-                <span class="material-symbols-outlined text-sm">add_circle</span> + Thêm 1 Từ
-              </button>
-              <button onclick="App.openBatchTableModal()" class="bg-primary-container text-on-primary-container px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift shadow-sm">
-                <span class="material-symbols-outlined text-sm">table_rows</span> + Thêm Dạng Bảng
-              </button>
-            ` : ''}
+            <button onclick="App.openCreateVocabularyModal(null, ${targetClassId})" class="bg-primary text-on-primary px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift shadow-sm">
+              <span class="material-symbols-outlined text-sm">add_circle</span> + Thêm 1 Từ
+            </button>
+            <button onclick="App.openBatchTableModal(null, ${targetClassId})" class="bg-primary-container text-on-primary-container px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift shadow-sm">
+              <span class="material-symbols-outlined text-sm">table_rows</span> + Thêm Dạng Bảng
+            </button>
             <button onclick="App.exportFilteredVocabulary()" class="bg-surface-container text-on-surface px-4 py-2.5 rounded-xl font-bold text-xs border border-outline-variant/40 flex items-center gap-1.5 hover:bg-surface-container-high">
               <span class="material-symbols-outlined text-sm">download</span> Xuất Excel
             </button>
@@ -6188,7 +6120,7 @@ window.App = {
 
         <!-- Filters Bar -->
         <div class="bg-surface-container-lowest p-4 rounded-2xl ambient-shadow border border-outline-variant/30 flex flex-col md:flex-row items-center gap-3">
-          ${!isStudent && managedClasses.length > 0 ? `
+          ${managedClasses.length > 1 || (!isStudent && managedClasses.length > 0) ? `
             <select 
               onchange="App.selectClass(this.value)"
               class="w-full md:w-60 py-2.5 pl-3 pr-8 bg-surface-container-low border border-outline-variant/40 rounded-xl text-xs font-bold text-primary focus:outline-none"
@@ -6255,18 +6187,16 @@ window.App = {
 
                 <div class="flex items-center justify-between pt-3 border-t border-outline-variant/30 text-xs text-outline mt-2 gap-2">
                   <span class="truncate max-w-[160px] text-[11px]" title="${escapeHtml(lessonLabel)}">${escapeHtml(lessonLabel)}</span>
-                  ${canEdit ? `
-                    <div class="flex items-center gap-2.5 shrink-0">
-                      <button onclick="App.openEditVocabularyModal(${item.id})" class="text-primary hover:underline font-bold text-xs flex items-center gap-0.5" title="Chỉnh sửa từ vựng này">
-                        <span class="material-symbols-outlined text-sm">edit</span>
-                        <span>Sửa</span>
-                      </button>
-                      <button onclick="App.deleteVocabulary(${item.id}, '${safeWordJs}')" class="text-error hover:underline font-bold text-xs flex items-center gap-0.5" title="Xóa từ này">
-                        <span class="material-symbols-outlined text-sm">delete</span>
-                        <span>Xóa</span>
-                      </button>
-                    </div>
-                  ` : ''}
+                  <div class="flex items-center gap-2.5 shrink-0">
+                    <button onclick="App.openEditVocabularyModal(${item.id})" class="text-primary hover:underline font-bold text-xs flex items-center gap-0.5" title="Chỉnh sửa từ vựng này">
+                      <span class="material-symbols-outlined text-sm">edit</span>
+                      <span>Sửa</span>
+                    </button>
+                    <button onclick="App.deleteVocabulary(${item.id}, '${safeWordJs}')" class="text-error hover:underline font-bold text-xs flex items-center gap-0.5" title="Xóa từ này">
+                      <span class="material-symbols-outlined text-sm">delete</span>
+                      <span>Xóa</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             `;
@@ -6274,12 +6204,12 @@ window.App = {
             <div class="col-span-full py-16 bg-surface-container-lowest rounded-2xl border border-outline-variant/30 text-center flex flex-col items-center justify-center">
               <span class="material-symbols-outlined text-5xl text-outline mb-2">menu_book</span>
               <p class="font-headline-md text-base font-bold text-on-surface">${searchLower ? 'Không tìm thấy từ vựng khớp với từ khóa' : 'Chưa có từ vựng nào trong lớp/bài học này'}</p>
-              ${canEdit && !searchLower ? `
+              ${!searchLower ? `
                 <div class="flex items-center gap-3 mt-3 flex-wrap justify-center">
                   <button onclick="App.openCreateVocabularyModal(null, ${targetClassId})" class="bg-primary text-on-primary px-5 py-2.5 rounded-xl font-bold text-xs btn-press">
                     + Thêm 1 Từ Vựng Ngay
                   </button>
-                  <button onclick="App.openBatchTableModal()" class="bg-surface-container text-primary px-5 py-2.5 rounded-xl font-bold text-xs border border-primary/30">
+                  <button onclick="App.openBatchTableModal(null, ${targetClassId})" class="bg-surface-container text-primary px-5 py-2.5 rounded-xl font-bold text-xs border border-primary/30">
                     + Thêm Từ Dạng Bảng
                   </button>
                 </div>
@@ -6293,8 +6223,6 @@ window.App = {
 
   // 6. Flashcards 3D View (Lesson-Specific & Class-Wide)
   renderFlashcardsView() {
-    const isStudent = state.currentUser?.role === 'student';
-    const canEdit = !isStudent;
     const targetClassId = this.getEffectiveClassId();
     const activeClass = state.classes.find(c => Number(c.id) === targetClassId) || state.classes[0] || { name: "Lớp học" };
     const classLessons = state.lessons.filter(l => Number(l.class_id) === targetClassId);
@@ -6317,7 +6245,7 @@ window.App = {
           <h2 class="font-headline-md text-lg font-bold text-on-surface">
             ${activeLesson ? `Chưa có từ vựng trong ${escapeHtml(activeLesson.title)}` : `Chưa có từ vựng nào trong ${escapeHtml(activeClass.name)}`}
           </h2>
-          <p class="text-xs text-outline mt-1 mb-5">Chọn bài học khác${canEdit ? ' hoặc thêm từ vựng mới' : ''} để bắt đầu luyện Flashcard 3D.</p>
+          <p class="text-xs text-outline mt-1 mb-5">Chọn bài học khác hoặc thêm từ vựng mới để bắt đầu luyện Flashcard 3D.</p>
 
           <!-- Lesson Switcher Dropdown -->
           <div class="w-full mb-4">
@@ -6334,16 +6262,14 @@ window.App = {
             </select>
           </div>
 
-          ${canEdit ? `
-            <div class="flex items-center gap-3 flex-wrap justify-center">
-              <button onclick="App.openCreateVocabularyModal(${state.selectedLessonId || 'null'}, ${targetClassId})" class="bg-primary text-on-primary px-5 py-2.5 rounded-xl font-bold text-xs btn-press hover-lift">
-                + Thêm Từ Vựng Ngay
-              </button>
-              <button onclick="App.openBatchTableModal()" class="bg-surface-container text-primary px-4 py-2.5 rounded-xl font-bold text-xs border border-primary/30">
-                Bảng Nhập Từ
-              </button>
-            </div>
-          ` : ''}
+          <div class="flex items-center gap-3 flex-wrap justify-center">
+            <button onclick="App.openCreateVocabularyModal(${state.selectedLessonId || 'null'}, ${targetClassId})" class="bg-primary text-on-primary px-5 py-2.5 rounded-xl font-bold text-xs btn-press hover-lift">
+              + Thêm Từ Vựng Ngay
+            </button>
+            <button onclick="App.openBatchTableModal(${state.selectedLessonId || 'null'}, ${targetClassId})" class="bg-surface-container text-primary px-4 py-2.5 rounded-xl font-bold text-xs border border-primary/30">
+              Bảng Nhập Từ
+            </button>
+          </div>
         </div>
       `;
     }
@@ -7873,18 +7799,16 @@ window.App = {
                   Lớp chưa có Thuật ngữ & Định nghĩa nào
                 </h3>
                 <p class="text-xs sm:text-sm text-outline mb-6 leading-relaxed">
-                  Lớp học này hiện chưa có thuật ngữ nào.${!isStudent ? ' Bạn có thể tự tạo các Bài học / Unit và tự nhập Thuật ngữ kèm Definition tiếng Anh để bắt đầu học flashcard 3D và làm bài tập gõ tay.' : ''}
+                  Lớp học này hiện chưa có thuật ngữ nào. Bạn có thể tự tạo các Bài học / Unit và tự nhập Thuật ngữ kèm Definition tiếng Anh để bắt đầu học flashcard 3D và làm bài tập gõ tay.
                 </p>
-                ${!isStudent ? `
-                  <div class="flex flex-wrap items-center justify-center gap-3">
-                    <button onclick="App.openCreateLessonModal(${targetClass.id})" class="px-5 py-2.5 rounded-xl bg-surface-container hover:bg-surface-container-high text-on-surface font-bold text-xs flex items-center gap-2 transition-colors">
-                      <span class="material-symbols-outlined text-base text-primary">add</span> + Thêm Bài Học / Unit
-                    </button>
-                    <button onclick="App.openCreateVocabularyModal(null, ${targetClass.id})" class="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-black font-black text-xs flex items-center gap-2 shadow-md btn-press">
-                      <span class="material-symbols-outlined text-base">add_circle</span> + Thêm Thuật Ngữ Mới
-                    </button>
-                  </div>
-                ` : ''}
+                <div class="flex flex-wrap items-center justify-center gap-3">
+                  <button onclick="App.openCreateLessonModal(${targetClass.id})" class="px-5 py-2.5 rounded-xl bg-surface-container hover:bg-surface-container-high text-on-surface font-bold text-xs flex items-center gap-2 transition-colors">
+                    <span class="material-symbols-outlined text-base text-primary">add</span> + Thêm Bài Học / Unit
+                  </button>
+                  <button onclick="App.openCreateVocabularyModal(null, ${targetClass.id})" class="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-black font-black text-xs flex items-center gap-2 shadow-md btn-press">
+                    <span class="material-symbols-outlined text-base">add_circle</span> + Thêm Thuật Ngữ Mới
+                  </button>
+                </div>
               </div>
             </div>
           </div>

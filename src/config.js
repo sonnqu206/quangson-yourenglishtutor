@@ -21,7 +21,8 @@ export const CONFIG = {
   },
   GEMINI: {
     API_KEY: (typeof process !== "undefined" && (process.env?.GEMINI_API_KEY || process.env?.NEXT_PUBLIC_GEMINI_API_KEY)) || (typeof localStorage !== "undefined" && localStorage.getItem("GEMINI_API_KEY")) || "",
-    MODEL: "gemini-1.5-flash",
+    MODEL: "gemini-2.5-flash",
+    FALLBACK_MODELS: ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-3.5-flash-lite"],
   },
   AUDIO: {
     DEFAULT_RATE: 0.9,
