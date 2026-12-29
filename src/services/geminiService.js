@@ -10,6 +10,14 @@ let cachedApiKey = "";
 
 export const GeminiService = {
   /**
+   * Làm mới API Key trong cache khi Host cập nhật cấu hình
+   */
+  setApiKey(apiKey) {
+    cachedApiKey = String(apiKey || "").trim();
+    CONFIG.GEMINI.API_KEY = cachedApiKey;
+  },
+
+  /**
    * Lấy API Key động từ Database chung (Supabase Cloud) hoặc cấu hình
    */
   async getEffectiveApiKey() {
@@ -206,7 +214,7 @@ Trả về DUY NHẤT 1 mảng JSON các object theo đúng thứ tự (không k
    * 4. 'type_vi': Tự luận - Nhập nghĩa tiếng Việt theo từ tiếng Anh
    * Cấu trúc ngữ pháp (is_grammar: true) xuất hiện linh hoạt dưới các dạng Trắc nghiệm chuẩn cấu trúc.
    */
-  async generateMultiFormatQuiz(vocabList, numQuestions = 10) {
+  async generateMultiFormatQuiz(vocabList, numQuestions = 10, fallbackDistractorPool = []) {
     if (!vocabList || vocabList.length === 0) return [];
     
     // 1. Trộn ngẫu nhiên danh sách từ vựng theo thuật toán Fisher-Yates
@@ -216,19 +224,51 @@ Trả về DUY NHẤT 1 mảng JSON các object theo đúng thứ tự (không k
       [shuffledVocab[i], shuffledVocab[j]] = [shuffledVocab[j], shuffledVocab[i]];
     }
 
+    // Pool dùng để tạo đáp án nhiễu (ưu tiên vocabList, bổ sung thêm từ cùng lớp nếu bài học ít hơn 4 từ)
+    const distractorSource = [...vocabList];
+    const seenIds = new Set(vocabList.map(v => v.id));
+    (fallbackDistractorPool || []).forEach(v => {
+      if (v && !seenIds.has(v.id)) {
+        seenIds.add(v.id);
+        distractorSource.push(v);
+      }
+    });
+
     const selectedSubset = shuffledVocab.slice(0, Math.min(vocabList.length, numQuestions));
     const availableFormats = ['multiple_choice_meaning', 'multiple_choice_word', 'type_en', 'type_vi'];
 
     return selectedSubset.map((item, idx) => {
       const isGrammar = Boolean(item.is_grammar || item.word.includes('+') || item.word.toLowerCase().startsWith('used to'));
+      const distinctOtherMeanings = Array.from(new Set(
+        distractorSource
+          .filter(v => v.id !== item.id && v.meaning && v.meaning.trim().toLowerCase() !== String(item.meaning || '').trim().toLowerCase())
+          .map(v => v.meaning)
+      ));
+      const distinctOtherWords = Array.from(new Set(
+        distractorSource
+          .filter(v => v.id !== item.id && v.word && v.word.trim().toLowerCase() !== String(item.word || '').trim().toLowerCase())
+          .map(v => v.word)
+      ));
       
-      // Bốc ngẫu nhiên dạng bài cho từng câu hỏi
+      // Bốc ngẫu nhiên dạng bài cho từng câu hỏi (tránh tạo câu trắc nghiệm chỉ có 1 đáp án)
       let questionType;
       if (isGrammar) {
-        questionType = Math.random() < 0.5 ? 'multiple_choice_meaning' : 'multiple_choice_word';
+        if (distinctOtherMeanings.length >= 1 && distinctOtherWords.length >= 1) {
+          questionType = Math.random() < 0.5 ? 'multiple_choice_meaning' : 'multiple_choice_word';
+        } else if (distinctOtherMeanings.length >= 1) {
+          questionType = 'multiple_choice_meaning';
+        } else if (distinctOtherWords.length >= 1) {
+          questionType = 'multiple_choice_word';
+        } else {
+          questionType = 'type_vi';
+        }
       } else {
-        // Trộn ngẫu nhiên hoàn toàn 1 trong 4 dạng bài
-        questionType = availableFormats[Math.floor(Math.random() * availableFormats.length)];
+        const validFormats = availableFormats.filter(fmt => {
+          if (fmt === 'multiple_choice_meaning') return distinctOtherMeanings.length >= 1;
+          if (fmt === 'multiple_choice_word') return distinctOtherWords.length >= 1;
+          return true;
+        });
+        questionType = validFormats[Math.floor(Math.random() * validFormats.length)];
       }
 
       let questionTitle = "";
@@ -241,11 +281,7 @@ Trả về DUY NHẤT 1 mảng JSON các object theo đúng thứ tự (không k
           ? `Cấu trúc ngữ pháp "${item.word}" có ý nghĩa và cách dùng nào sau đây?`
           : `Từ vựng "${item.word}" ${item.ipa ? `(${item.ipa})` : ''} có nghĩa tiếng Việt chính xác là gì?`;
 
-        const otherMeanings = vocabList
-          .filter(v => v.id !== item.id && v.meaning !== item.meaning)
-          .map(v => v.meaning);
-        
-        // Trộn và lấy 3 đáp án nhiễu
+        const otherMeanings = [...distinctOtherMeanings];
         for (let i = otherMeanings.length - 1; i > 0; i--) {
           const j = Math.floor(Math.random() * (i + 1));
           [otherMeanings[i], otherMeanings[j]] = [otherMeanings[j], otherMeanings[i]];
@@ -253,7 +289,6 @@ Trả về DUY NHẤT 1 mảng JSON các object theo đúng thứ tự (không k
         const distractors = otherMeanings.slice(0, 3);
         
         allOptions = [item.meaning, ...distractors];
-        // Trộn 4 đáp án A, B, C, D
         for (let i = allOptions.length - 1; i > 0; i--) {
           const j = Math.floor(Math.random() * (i + 1));
           [allOptions[i], allOptions[j]] = [allOptions[j], allOptions[i]];
@@ -264,10 +299,7 @@ Trả về DUY NHẤT 1 mảng JSON các object theo đúng thứ tự (không k
       } else if (questionType === 'multiple_choice_word') {
         questionTitle = `Từ tiếng Anh nào sau đây mang ý nghĩa: "${item.meaning}"?`;
 
-        const otherWords = vocabList
-          .filter(v => v.id !== item.id && v.word !== item.word)
-          .map(v => v.word);
-        
+        const otherWords = [...distinctOtherWords];
         for (let i = otherWords.length - 1; i > 0; i--) {
           const j = Math.floor(Math.random() * (i + 1));
           [otherWords[i], otherWords[j]] = [otherWords[j], otherWords[i]];
@@ -291,19 +323,26 @@ Trả về DUY NHẤT 1 mảng JSON các object theo đúng thứ tự (không k
         correctAnswer = item.meaning;
       }
 
+      const exampleText = String(item.example || "").trim();
+      const explanationParts = [`"${item.word}" ${item.ipa ? `(${item.ipa})` : ''}: ${item.meaning}.`];
+      if (exampleText) {
+        explanationParts.push(`Ví dụ: "${exampleText}"`);
+      }
+
       return {
         id: idx + 1,
         word_id: item.id,
         word: item.word,
         meaning: item.meaning,
         ipa: item.ipa || "",
+        example: exampleText,
         is_grammar: isGrammar,
         type: questionType,
         question: questionTitle,
         options: allOptions,
         correct_index: correctOptionIdx,
         correct_answer: correctAnswer,
-        explanation: `"${item.word}" ${item.ipa ? `(${item.ipa})` : ''}: ${item.meaning}.`
+        explanation: explanationParts.join(' ')
       };
     });
   },

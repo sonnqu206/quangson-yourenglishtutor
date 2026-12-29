@@ -655,15 +655,22 @@ export const AuthService = {
       throw new Error("Mật khẩu hiện tại không chính xác!");
     }
 
+    const enrolledClasses = Array.isArray(users[idx].enrolled_classes) && users[idx].enrolled_classes.length > 0
+      ? users[idx].enrolled_classes
+      : null;
+    const preservedAlt = (typeof users[idx].alt_password === 'string' && users[idx].alt_password.startsWith('CLASSES:'))
+      ? users[idx].alt_password
+      : (enrolledClasses ? `CLASSES:${enrolledClasses.join(',')}` : null);
+
     users[idx].password = newPassword.trim();
-    users[idx].alt_password = null;
+    users[idx].alt_password = preservedAlt;
     saveStoredUsers(users);
 
     // Đồng bộ lên Supabase Cloud
     try {
       const client = getSupabase();
       if (client) {
-        await client.from('app_users').update({ password: newPassword.trim(), alt_password: null }).eq('id', userId);
+        await client.from('app_users').update({ password: newPassword.trim(), alt_password: preservedAlt }).eq('id', userId);
       }
     } catch (e) {
       console.warn("Supabase password update fallback:", e);
@@ -686,15 +693,22 @@ export const AuthService = {
       throw new Error("Không tìm thấy tài khoản người dùng!");
     }
 
+    const enrolledClasses = Array.isArray(users[idx].enrolled_classes) && users[idx].enrolled_classes.length > 0
+      ? users[idx].enrolled_classes
+      : null;
+    const preservedAlt = (typeof users[idx].alt_password === 'string' && users[idx].alt_password.startsWith('CLASSES:'))
+      ? users[idx].alt_password
+      : (enrolledClasses ? `CLASSES:${enrolledClasses.join(',')}` : null);
+
     users[idx].password = newPassword.trim();
-    users[idx].alt_password = null;
+    users[idx].alt_password = preservedAlt;
     saveStoredUsers(users);
 
     // Đồng bộ lên Supabase Cloud
     try {
       const client = getSupabase();
       if (client) {
-        await client.from('app_users').update({ password: newPassword.trim(), alt_password: null }).eq('id', userId);
+        await client.from('app_users').update({ password: newPassword.trim(), alt_password: preservedAlt }).eq('id', userId);
       }
     } catch (e) {
       console.warn("Supabase password update fallback:", e);
@@ -773,13 +787,12 @@ export const AuthService = {
       setCookie(COOKIE_NAME, JSON.stringify(cur), 30);
     }
 
-    // Đồng bộ lên Supabase Cloud
+    // Đồng bộ lên Supabase Cloud (chỉ gửi cột tồn tại trong schema app_users)
     try {
       const client = getSupabase();
       if (client) {
         await client.from('app_users').update({ 
-          streak: numericStreak,
-          last_study_date: dateStr
+          streak: numericStreak
         }).eq('id', userId);
       }
     } catch (e) {
@@ -811,10 +824,8 @@ export const AuthService = {
 
     try {
       const client = getSupabase();
-      if (client) {
-        const updatePayload = { managed_classes: managedClasses };
-        if (primaryClassId) updatePayload.class_id = primaryClassId;
-        await client.from('app_users').update(updatePayload).eq('id', userId);
+      if (client && primaryClassId) {
+        await client.from('app_users').update({ class_id: Number(primaryClassId) }).eq('id', userId);
       }
     } catch (e) {
       console.warn("Supabase managed_classes update fallback:", e);

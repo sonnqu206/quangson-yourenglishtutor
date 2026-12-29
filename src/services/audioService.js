@@ -34,7 +34,10 @@ class AudioService {
     // Cancel ongoing speech
     this.synth.cancel();
 
-    const cleanText = text.replace(/\/[^/]+\//g, '').trim(); // Remove IPA slashes if passed
+    const cleanText = String(text || '')
+      .replace(/(^|\s)\/[^/\s]+\/(?=\s|$)/g, '$1')
+      .replace(/\s+/g, ' ')
+      .trim(); // Remove standalone IPA slashes if passed
     if (!cleanText) return;
 
     const utterance = new SpeechSynthesisUtterance(cleanText);

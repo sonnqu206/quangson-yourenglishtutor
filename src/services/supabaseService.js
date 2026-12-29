@@ -94,7 +94,7 @@ const SEED_DATA = {
       class_id: 1,
       lesson_id: 2,
       word: "infrastructure",
-      meaning: "cơ sở hạ tầng (đường xá, cầu cống, điện nước)",
+      meaning: "cơ sở hạ tầng (đường sá, cầu cống, điện nước)",
       ipa: "/ˈɪn.frəˌstrʌk.tʃər/",
       example: "The city council is investing heavily in upgrading public transport infrastructure.",
       is_grammar: false,
@@ -219,9 +219,9 @@ const SEED_DATA = {
       duration_seconds: 245,
       created_at: "2026-08-28T14:30:00Z",
       details: [
-        { question: "Nghĩa của từ 'ubiquitous' là gì?", user_answer: "Phổ biến, có mặt ở khắp nơi", correct_answer: "Phổ biến, có mặt ở khắp nơi", is_correct: true, explanation: "Ubiquitous: có mặt ở khắp mọi nơi." },
-        { question: "Điền từ tiếng Anh: 'Sự kiên trì, bền bỉ'", user_answer: "perseverance", correct_answer: "perseverance", is_correct: true, explanation: "Perseverance: sự kiên trì vượt khó." },
-        { question: "Chọn cấu trúc đúng: 'Used to + ...'", user_answer: "V (nguyên thể)", correct_answer: "V (nguyên thể)", is_correct: true, explanation: "Used to + V diễn tả thói quen trong quá khứ." }
+        { question: "Nghĩa của từ 'ubiquitous' là gì?", user_answer: "phổ biến, xuất hiện ở khắp mọi nơi", correct_answer: "phổ biến, xuất hiện ở khắp mọi nơi", is_correct: true, explanation: "\"ubiquitous\" (/juːˈbɪk.wə.təs/): phổ biến, xuất hiện ở khắp mọi nơi." },
+        { question: "Điền từ tiếng Anh: 'tính xác thực, tính chân thật'", user_answer: "authenticity", correct_answer: "authenticity", is_correct: true, explanation: "\"authenticity\" (/ˌɔː.θenˈtɪs.ə.ti/): tính xác thực, tính chân thật." },
+        { question: "Chọn cấu trúc đúng: 'Used to + V (bare)'", user_answer: "Đã từng làm gì trong quá khứ nay không còn nữa", correct_answer: "Đã từng làm gì trong quá khứ nay không còn nữa", is_correct: true, explanation: "\"Used to + V (bare)\" (/juːst tuː/): Đã từng làm gì trong quá khứ nay không còn nữa." }
       ]
     },
     {
@@ -238,8 +238,8 @@ const SEED_DATA = {
       duration_seconds: 198,
       created_at: "2026-08-30T09:15:00Z",
       details: [
-        { question: "Điền từ tiếng Anh: 'Bền vững, thân thiện môi trường'", user_answer: "sustainable", correct_answer: "sustainable", is_correct: true, explanation: "Sustainable: bền vững." },
-        { question: "Nghĩa của 'meticulous'?", user_answer: "Tỉ mỉ, cẩn thận", correct_answer: "Tỉ mỉ, cẩn thận", is_correct: true, explanation: "Meticulous: cực kỳ tỉ mỉ." }
+        { question: "Điền từ tiếng Anh: 'tính kiên trì, sự bền chí vượt khó'", user_answer: "perseverance", correct_answer: "perseverance", is_correct: true, explanation: "\"perseverance\" (/ˌpɜː.sɪˈvɪə.rəns/): tính kiên trì, sự bền chí vượt khó." },
+        { question: "Nghĩa của 'infrastructure'?", user_answer: "cơ sở hạ tầng", correct_answer: "cơ sở hạ tầng (đường sá, cầu cống, điện nước)", is_correct: true, explanation: "\"infrastructure\" (/ˈɪn.frəˌstrʌk.tʃər/): cơ sở hạ tầng (đường sá, cầu cống, điện nước)." }
       ]
     },
     {
@@ -380,6 +380,9 @@ export function getSupabase() {
 }
 
 export const SupabaseService = {
+  isCloudOffline: false,
+  _realtimeSubscribed: false,
+
   /**
    * Lấy danh sách lớp học
    */
@@ -389,8 +392,14 @@ export const SupabaseService = {
     if (client) {
       try {
         const { data, error } = await client.from('classes').select('*').order('id', { ascending: true });
-        if (!error && data) supabaseData = data;
+        if (!error && data) {
+          supabaseData = data;
+          this.isCloudOffline = false;
+        } else if (error) {
+          this.isCloudOffline = true;
+        }
       } catch (err) {
+        this.isCloudOffline = true;
         console.warn("Supabase classes query fallback:", err);
       }
     }
@@ -857,15 +866,17 @@ export const SupabaseService = {
           const local = getLocalData();
           const idx = local.vocabulary.findIndex(v => v.id === Number(id));
           if (idx !== -1) {
+            const nextExample = payload.example !== undefined ? payload.example : (local.vocabulary[idx].example || "");
             local.vocabulary[idx] = { 
               ...local.vocabulary[idx], 
               ...payload, 
-              definition: payload.example, 
-              en: payload.example 
+              definition: payload.example !== undefined ? nextExample : (local.vocabulary[idx].definition || nextExample), 
+              en: payload.example !== undefined ? nextExample : (local.vocabulary[idx].en || nextExample) 
             };
             saveLocalData(local);
           }
-          return { ...data[0], definition: payload.example, en: payload.example };
+          const resolvedExample = payload.example !== undefined ? payload.example : (data[0].example || "");
+          return { ...data[0], definition: resolvedExample, en: resolvedExample };
         }
         if (error) {
           console.warn("Supabase updateVocabulary error:", error);
@@ -878,11 +889,12 @@ export const SupabaseService = {
     const local = getLocalData();
     const idx = local.vocabulary.findIndex(v => v.id === Number(id));
     if (idx !== -1) {
+      const nextExample = payload.example !== undefined ? payload.example : (local.vocabulary[idx].example || "");
       local.vocabulary[idx] = { 
         ...local.vocabulary[idx], 
         ...payload, 
-        definition: payload.example, 
-        en: payload.example 
+        definition: payload.example !== undefined ? nextExample : (local.vocabulary[idx].definition || nextExample), 
+        en: payload.example !== undefined ? nextExample : (local.vocabulary[idx].en || nextExample) 
       };
       saveLocalData(local);
       return local.vocabulary[idx];
@@ -1158,8 +1170,11 @@ export const SupabaseService = {
    * Đăng ký nhận sự kiện realtime từ Supabase và LocalStorage
    */
   subscribeToRealtimeData(callback) {
+    if (this._realtimeSubscribed) return;
+    this._realtimeSubscribed = true;
+
     const client = getSupabase();
-    if (client) {
+    if (client && !this.isCloudOffline) {
       try {
         client.channel('public:sync')
           .on('postgres_changes', { event: '*', schema: 'public', table: 'study_sessions' }, payload => {
@@ -1208,7 +1223,7 @@ export const SupabaseService = {
     }
     const local = getLocalData();
     if (local.study_sessions) {
-      local.study_sessions = local.study_sessions.filter(s => s.id !== id);
+      local.study_sessions = local.study_sessions.filter(s => Number(s.id) !== Number(id));
       saveLocalData(local);
     }
     return true;
@@ -1229,10 +1244,10 @@ export const SupabaseService = {
     }
     const local = getLocalData();
     if (local.test_sessions) {
-      local.test_sessions = local.test_sessions.filter(s => s.id !== id);
+      local.test_sessions = local.test_sessions.filter(s => Number(s.id) !== Number(id));
     }
     if (local.session_details) {
-      local.session_details = local.session_details.filter(d => d.session_id !== id);
+      local.session_details = local.session_details.filter(d => Number(d.session_id) !== Number(id));
     }
     saveLocalData(local);
     return true;
@@ -1270,19 +1285,15 @@ export const SupabaseService = {
       try {
         const { error } = await client
           .from('app_users')
-          .update({ password: cleanKey })
-          .eq('username', '__system_config__');
-        if (error) {
-          // If row does not exist, upsert it
-          await client.from('app_users').upsert({
+          .upsert({
             id: "cfg-00000000-0000-0000-0000-000000000001",
             username: "__system_config__",
             password: cleanKey,
             full_name: "Hệ thống Cấu hình Chung",
             role: "config",
             email: "config@lingolms.internal"
-          });
-        }
+          }, { onConflict: 'username' });
+        if (error) throw error;
         return true;
       } catch (err) {
         console.error("Lỗi cập nhật cấu hình hệ thống lên Supabase:", err);

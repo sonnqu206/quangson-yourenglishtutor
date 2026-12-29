@@ -51,6 +51,7 @@ export const state = {
   flashcardFlipped: false,
   knownWords: new Set(),
   studyList: [],
+  flashcardReviewIds: new Set(),
   flashcardStartTime: null,
   flashcardCardsViewed: 0,
   flashcardCardsMastered: 0,
@@ -60,12 +61,15 @@ export const state = {
   quizIndex: 0,
   quizTimer: 0,
   quizTimerInterval: null,
+  isSubmittingQuiz: false,
   lastQuizResult: null,
   pendingTargetTab: null,
   quizLessonId: null,
   quizIsRandom: false,
   quizRequestedCount: null,
   quizSessionCode: "",
+  isOfflineMode: false,
+  offlineBannerDismissed: false,
 
   // Tutor Chat state
   isTutorTyping: false,
@@ -93,7 +97,33 @@ export const state = {
   }
 };
 
-// Toast Notification Utility
+const DEFAULT_TUTOR_MESSAGES = [
+  {
+    sender: 'bot',
+    text: 'Chào bạn! Mình là trợ lý học tập AI của Quang Sơn (Host). Bạn có thắc mắc gì về từ vựng, ngữ pháp hay bài tập tiếng Anh không? Hãy nhắn cho mình nhé!'
+  }
+];
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function escapeJsString(str) {
+  return escapeHtml(
+    String(str ?? "")
+      .replace(/\\/g, "\\\\")
+      .replace(/'/g, "\\'")
+      .replace(/\r/g, "")
+      .replace(/\n/g, " ")
+  );
+}
+
+// Toast Notification Utility (safe against XSS)
 export function showToast(message, type = 'success') {
   const container = document.getElementById('toast-container');
   if (!container) return;
@@ -103,10 +133,13 @@ export function showToast(message, type = 'success') {
   const icon = type === 'success' ? 'check_circle' : type === 'error' ? 'error' : 'info';
 
   toast.className = `flex items-center gap-3 px-5 py-3 rounded-lg shadow-lg ${bgClass} font-label-md transition-all duration-300 transform translate-y-2 opacity-0 z-50`;
-  toast.innerHTML = `
-    <span class="material-symbols-outlined text-xl">${icon}</span>
-    <span>${message}</span>
-  `;
+  const iconEl = document.createElement('span');
+  iconEl.className = 'material-symbols-outlined text-xl shrink-0';
+  iconEl.textContent = icon;
+  const msgEl = document.createElement('span');
+  msgEl.textContent = String(message ?? "");
+  toast.appendChild(iconEl);
+  toast.appendChild(msgEl);
 
   container.appendChild(toast);
   requestAnimationFrame(() => {
@@ -123,13 +156,63 @@ function cleanString(str) {
   return String(str || "")
     .toLowerCase()
     .trim()
-    .replace(/[.,\/#!$%\^&\*;:{}=\-_`~()?"']/g, "")
-    .replace(/\s+/g, " ");
+    .replace(/[-_/]/g, " ")
+    .replace(/[.,#!$%\^&\*;:{}=`~()?"']/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function gradeVietnameseAnswer(userRaw, expectedRaw) {
+  const userText = cleanString(userRaw);
+  const fullExpected = cleanString(expectedRaw);
+  if (!userText || !fullExpected) return false;
+  if (userText === fullExpected) return true;
+
+  // Không chấp nhận chuỗi 1 ký tự trừ khi đáp án chuẩn cũng chỉ 1 ký tự
+  if (userText.length < 2) return false;
+
+  const rawWithoutParens = String(expectedRaw || "").replace(/\([^)]*\)/g, " ");
+  const candidateSet = new Set();
+  const addClause = (rawClause) => {
+    const c = cleanString(rawClause);
+    if (c.length >= 2) {
+      candidateSet.add(c);
+      const stripped = c.replace(/^(sự|tính|nỗi|việc|người|cái)\s+/i, "").trim();
+      if (stripped.length >= 2) candidateSet.add(stripped);
+    }
+  };
+
+  addClause(expectedRaw);
+  addClause(rawWithoutParens);
+  String(expectedRaw || "").split(/[,;/]/).forEach(addClause);
+  rawWithoutParens.split(/[,;/]/).forEach(addClause);
+
+  if (candidateSet.has(userText)) return true;
+
+  const userWords = Array.from(new Set(userText.split(" ").filter(Boolean)));
+  if (userWords.length === 0) return false;
+
+  for (const clause of candidateSet) {
+    const clauseWords = Array.from(new Set(clause.split(" ").filter(Boolean)));
+    if (clauseWords.length === 0) continue;
+
+    // Yêu cầu khớp từ nguyên vẹn (không khớp chuỗi con 1 ký tự)
+    const matchedCount = clauseWords.filter(w => userWords.includes(w)).length;
+    const recall = matchedCount / clauseWords.length;
+    const precision = matchedCount / userWords.length;
+
+    if (clauseWords.length === 1) {
+      if (userText === clause) return true;
+    } else if (recall >= 0.75 && precision >= 0.6 && userText.length >= Math.floor(clause.length * 0.6)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function formatMarkdown(text) {
   if (!text) return "";
-  return text
+  return escapeHtml(text)
     .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
     .replace(/\*(.*?)\*/g, '<em>$1</em>')
     .replace(/`([^`]+)`/g, '<code class="px-1.5 py-0.5 rounded bg-surface-container font-mono text-xs text-primary">$1</code>')
@@ -162,15 +245,21 @@ window.App = {
       state.currentRole = activeUser.role;
       state.selectedClassId = activeUser.class_id || 1;
       state.currentTab = 'dashboard';
+      this.loadKnownWords(activeUser.id);
+      await this.loadAllData();
+      this.setupRealtimeSubscription();
     } else {
       state.currentUser = null;
       state.currentTab = 'login';
     }
 
-    await this.loadAllData();
+    this.render();
+    this.bindGlobalEvents();
+  },
 
-    // Đăng ký nhận sự kiện realtime từ LocalStorage hoặc Supabase để cập nhật báo cáo
+  setupRealtimeSubscription() {
     SupabaseService.subscribeToRealtimeData(async (event, payload) => {
+      if (!state.currentUser) return;
       let shouldRender = false;
       if (event === 'study_sessions_local') {
         state.studySessions = payload;
@@ -187,13 +276,118 @@ window.App = {
         shouldRender = true;
       }
       
-      if (shouldRender && (state.currentTab === 'dashboard' || state.currentTab === 'class_hub')) {
+      if (shouldRender && ['dashboard', 'classes', 'reports'].includes(state.currentTab)) {
         this.render();
       }
     });
+  },
 
+  getKnownWordsStorageKey(userId = state.currentUser?.id) {
+    return `QUANG_SON_KNOWN_WORDS_V1_${userId || 'guest'}`;
+  },
+
+  loadKnownWords(userId = state.currentUser?.id) {
+    try {
+      const raw = localStorage.getItem(this.getKnownWordsStorageKey(userId));
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          state.knownWords = new Set(parsed.map(Number).filter(n => !isNaN(n)));
+          return;
+        }
+      }
+    } catch (e) {}
+    state.knownWords = new Set();
+  },
+
+  saveKnownWords() {
+    if (!state.currentUser) return;
+    try {
+      localStorage.setItem(
+        this.getKnownWordsStorageKey(state.currentUser.id),
+        JSON.stringify(Array.from(state.knownWords))
+      );
+    } catch (e) {}
+  },
+
+  getEffectiveClassId() {
+    const user = state.currentUser;
+    const managed = this.getManagedClasses(user);
+    const currentId = Number(state.selectedClassId);
+    if (currentId && managed.some(c => Number(c.id) === currentId)) {
+      return currentId;
+    }
+    if (managed.length > 0) return Number(managed[0].id);
+    return Number(user?.class_id || state.classes[0]?.id || 1);
+  },
+
+  handleSearchInput(stateField, value, inputEl) {
+    const selStart = inputEl?.selectionStart ?? value.length;
+    const selEnd = inputEl?.selectionEnd ?? value.length;
+    const inputId = inputEl?.id;
+    state[stateField] = value;
     this.render();
-    this.bindGlobalEvents();
+    if (inputId) {
+      const restored = document.getElementById(inputId);
+      if (restored) {
+        restored.focus();
+        try { restored.setSelectionRange(selStart, selEnd); } catch (e) {}
+      }
+    }
+  },
+
+  exportClassVocabulary(classId = null) {
+    const targetClassId = Number(classId || this.getEffectiveClassId());
+    const vocab = state.vocabulary.filter(v => Number(v.class_id) === targetClassId);
+    if (vocab.length === 0) {
+      showToast("Lớp học này chưa có từ vựng nào để xuất Excel!", "warning");
+      return;
+    }
+    const cls = state.classes.find(c => Number(c.id) === targetClassId);
+    const safeName = (cls?.class_code || `Lop_${targetClassId}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+    ExcelService.exportVocabulary(vocab, `Quang_Son_Tu_Vung_${safeName}.xlsx`);
+    showToast(`Đã xuất ${vocab.length} từ vựng ra file Excel!`, "success");
+  },
+
+  exportFilteredVocabulary() {
+    const targetClassId = this.getEffectiveClassId();
+    const filtered = state.vocabulary.filter(v => {
+      const matchClass = Number(v.class_id) === targetClassId;
+      const matchLesson = !state.selectedLessonId || Number(v.lesson_id) === Number(state.selectedLessonId);
+      const matchGrammar = state.filterGrammar === 'all'
+        ? true
+        : state.filterGrammar === 'grammar'
+          ? Boolean(v.is_grammar)
+          : !Boolean(v.is_grammar);
+      const q = (state.searchQuery || '').toLowerCase().trim();
+      const matchSearch = !q ||
+        (v.word || '').toLowerCase().includes(q) ||
+        (v.meaning || '').toLowerCase().includes(q);
+      return matchClass && matchLesson && matchGrammar && matchSearch;
+    });
+    if (filtered.length === 0) {
+      showToast("Không có từ vựng nào khớp bộ lọc để xuất Excel!", "warning");
+      return;
+    }
+    ExcelService.exportVocabulary(filtered);
+    showToast(`Đã xuất ${filtered.length} từ vựng ra file Excel!`, "success");
+  },
+
+  exportClassTestResults(classId = null) {
+    if (state.currentUser?.role === 'student') {
+      showToast("Học sinh chỉ được phép xuất báo cáo học tập của chính mình!", "error");
+      return;
+    }
+    const targetClassId = Number(classId || this.getEffectiveClassId());
+    const sessions = (state.testSessions || []).filter(s => Number(s.class_id) === targetClassId);
+    if (sessions.length === 0) {
+      showToast("Lớp học này chưa có bài kiểm tra nào để xuất báo cáo!", "warning");
+      return;
+    }
+    const cls = state.classes.find(c => Number(c.id) === targetClassId);
+    const safeName = (cls?.class_code || `Lop_${targetClassId}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+    ExcelService.exportTestResults(sessions, `Quang_Son_Bao_Cao_${safeName}.xlsx`);
+    showToast(`Đã xuất ${sessions.length} phiên kiểm tra ra file Excel!`, "success");
   },
 
   /**
@@ -261,6 +455,7 @@ window.App = {
       state.testSessions = testSessions || [];
       state.usersList = users || AuthService.getAllUsers();
       state.studySessions = studySessions || [];
+      state.isOfflineMode = Boolean(SupabaseService.isCloudOffline);
 
       // Luôn đồng bộ lại thông tin mới nhất của currentUser từ usersList
       if (state.currentUser) {
@@ -270,28 +465,34 @@ window.App = {
         }
       }
 
-      // For students, lock selectedClassId strictly to their assigned classes
+      // Đảm bảo selectedClassId nằm trong phạm vi lớp được phép truy cập
       if (state.currentUser && state.currentUser.role === 'student') {
         const myClasses = this.getManagedClasses(state.currentUser);
-        if (!state.selectedClassId || !myClasses.some(c => c.id === Number(state.selectedClassId))) {
-          state.selectedClassId = myClasses[0]?.id || Number(state.currentUser.class_id) || 11;
+        if (!state.selectedClassId || !myClasses.some(c => Number(c.id) === Number(state.selectedClassId))) {
+          state.selectedClassId = myClasses[0]?.id || Number(state.currentUser.class_id) || 1;
           state.selectedClassDetailId = state.selectedClassId;
         }
       } else if (state.currentUser && state.currentUser.role === 'assistant_teacher') {
         const myClasses = this.getManagedClasses(state.currentUser);
-        if (!state.selectedClassId || !myClasses.some(c => c.id === state.selectedClassId)) {
+        if (!state.selectedClassId || !myClasses.some(c => Number(c.id) === Number(state.selectedClassId))) {
           state.selectedClassId = myClasses[0]?.id || Number(state.currentUser.class_id) || 1;
         }
       } else if (!state.selectedClassId && state.classes.length > 0) {
         state.selectedClassId = state.classes[0].id;
       }
 
-      // Mặc định selectedLessonId = null để hiển thị toàn bộ bài học, không bị lọc ẩn từ vựng
-      state.selectedLessonId = null;
+      // Giữ lại selectedLessonId nếu bài học vẫn tồn tại thuộc lớp đang chọn
+      if (state.selectedLessonId) {
+        const stillValid = state.lessons.some(
+          l => Number(l.id) === Number(state.selectedLessonId) && Number(l.class_id) === Number(state.selectedClassId)
+        );
+        if (!stillValid) state.selectedLessonId = null;
+      }
 
       this.updateStudyList();
     } catch (err) {
       console.error("Lỗi khi tải dữ liệu:", err);
+      state.isOfflineMode = true;
       showToast("Đang dùng dữ liệu cục bộ.", "info");
     }
   },
@@ -300,15 +501,14 @@ window.App = {
    * Cập nhật danh sách từ vựng ôn tập (Hỗ trợ cách ly theo Lớp và Chuyên đề bài học)
    */
   updateStudyList() {
-    const isStudent = state.currentUser?.role === 'student';
-    const targetClassId = isStudent ? Number(state.currentUser.class_id || 1) : Number(state.selectedClassId || 1);
-    
-    const classVocab = state.vocabulary.filter(v => v.class_id === targetClassId);
+    const targetClassId = this.getEffectiveClassId();
+    const classVocab = state.vocabulary.filter(v => Number(v.class_id) === targetClassId);
     if (state.selectedLessonId) {
-      state.studyList = classVocab.filter(v => v.lesson_id === Number(state.selectedLessonId));
+      state.studyList = classVocab.filter(v => Number(v.lesson_id) === Number(state.selectedLessonId));
     } else {
       state.studyList = [...classVocab];
     }
+    state.flashcardReviewIds = new Set();
   },
 
   // =========================================================================
@@ -331,10 +531,19 @@ window.App = {
       state.currentUser = user;
       state.currentRole = user.role;
       state.selectedClassId = user.class_id || 1;
+      state.selectedClassDetailId = null;
+      state.selectedLessonId = null;
+      state.selectedReportStudentId = null;
+      state.searchQuery = '';
+      state.studentSearchQuery = '';
+      state.chatMessages = DEFAULT_TUTOR_MESSAGES.map(m => ({ ...m }));
+      state.navigationHistory = ['dashboard'];
       state.currentTab = 'dashboard';
+      this.loadKnownWords(user.id);
 
       showToast(`Đăng nhập thành công! Chào mừng ${user.full_name} 🎉`, "success");
       await this.loadAllData();
+      this.setupRealtimeSubscription();
       this.render();
     } catch (err) {
       showToast(err.message, "error");
@@ -363,9 +572,30 @@ window.App = {
 
   handleLogout() {
     if (!confirm("Bạn có chắc chắn muốn đăng xuất khỏi hệ thống?")) return;
+    if (state.quizTimerInterval) {
+      clearInterval(state.quizTimerInterval);
+      state.quizTimerInterval = null;
+    }
     AuthService.logout();
     state.currentUser = null;
+    state.currentRole = 'student';
     state.currentTab = 'login';
+    state.navigationHistory = ['dashboard'];
+    state.selectedClassDetailId = null;
+    state.selectedLessonId = null;
+    state.selectedReportStudentId = null;
+    state.searchQuery = '';
+    state.studentSearchQuery = '';
+    state.currentQuiz = [];
+    state.lastQuizResult = null;
+    state.isSubmittingQuiz = false;
+    state.pendingTargetTab = null;
+    state.flashcardStartTime = null;
+    state.flashcardCardsViewed = 0;
+    state.flashcardCardsMastered = 0;
+    state.knownWords = new Set();
+    state.flashcardReviewIds = new Set();
+    state.chatMessages = DEFAULT_TUTOR_MESSAGES.map(m => ({ ...m }));
     showToast("Đã đăng xuất thành công!", "info");
     this.render();
   },
@@ -504,6 +734,10 @@ window.App = {
   },
 
   async handleDeleteUser(userId, name) {
+    if (state.currentUser && (String(state.currentUser.id) === String(userId) || state.currentUser.username === String(userId))) {
+      showToast("Không thể tự xóa tài khoản đang đăng nhập!", "error");
+      return;
+    }
     if (!confirm(`Bạn có chắc muốn xóa vĩnh viễn tài khoản "${name}"?`)) return;
     try {
       await AuthService.deleteUser(userId);
@@ -588,7 +822,7 @@ window.App = {
     if (!modal) return;
 
     const user = (state.usersList || []).find(u => String(u.id) === String(userId) || u.username === String(userId)) ||
-                 AuthService.getUsers().find(u => String(u.id) === String(userId) || u.username === String(userId));
+                 AuthService.getAllUsers().find(u => String(u.id) === String(userId) || u.username === String(userId));
     if (!user) {
       showToast("Không tìm thấy thông tin học sinh!", "error");
       return;
@@ -611,7 +845,8 @@ window.App = {
 
     const listContainer = document.getElementById('assign-classes-list');
     if (listContainer) {
-      listContainer.innerHTML = state.classes.map(c => {
+      const assignableClasses = this.getManagedClasses(state.currentUser);
+      listContainer.innerHTML = assignableClasses.map(c => {
         const isChecked = enrolledIds.includes(Number(c.id));
         const isChild = Boolean(c.parent_id || c.category === 'HUST_CHILD');
         return `
@@ -624,10 +859,10 @@ window.App = {
             />
             <div class="flex-1">
               <div class="flex items-center gap-2">
-                <span class="font-bold text-xs text-on-surface">${c.name}</span>
+                <span class="font-bold text-xs text-on-surface">${escapeHtml(c.name)}</span>
                 ${isChild ? '<span class="px-1.5 py-0.5 rounded bg-primary/10 text-primary text-[10px] font-bold">Lớp con HUST</span>' : ''}
               </div>
-              <span class="text-[11px] text-outline font-mono">Mã lớp: ${c.class_code}</span>
+              <span class="text-[11px] text-outline font-mono">Mã lớp: ${escapeHtml(c.class_code)}</span>
             </div>
           </label>
         `;
@@ -668,10 +903,18 @@ window.App = {
   // =========================================================================
 
   openImportVocabAIModal(prefilledClassId = null, prefilledLessonId = null) {
+    if (state.currentUser?.role === 'student') {
+      showToast("Chỉ giáo viên mới có quyền nhập từ vựng từ file!", "error");
+      return;
+    }
     const modal = document.getElementById('import-vocab-ai-modal');
     if (!modal) return;
 
-    const targetClassId = Number(prefilledClassId || state.selectedClassDetailId || state.selectedClassId || 1);
+    const allowedClasses = this.getManagedClasses(state.currentUser);
+    let targetClassId = Number(prefilledClassId || state.selectedClassDetailId || this.getEffectiveClassId());
+    if (!allowedClasses.some(c => Number(c.id) === targetClassId) && allowedClasses.length > 0) {
+      targetClassId = Number(allowedClasses[0].id);
+    }
     const classLessons = state.lessons.filter(l => Number(l.class_id) === targetClassId);
 
     // Ưu tiên chọn: prefilledLessonId -> state.selectedLessonId đang chọn -> Bài học mới nhất của lớp
@@ -685,8 +928,8 @@ window.App = {
 
     const classSelect = document.getElementById('import-ai-target-class');
     if (classSelect) {
-      classSelect.innerHTML = state.classes.map(c => 
-        `<option value="${c.id}" ${Number(c.id) === targetClassId ? 'selected' : ''}>${c.name} (Mã: ${c.class_code})</option>`
+      classSelect.innerHTML = allowedClasses.map(c => 
+        `<option value="${c.id}" ${Number(c.id) === targetClassId ? 'selected' : ''}>${escapeHtml(c.name)} (Mã: ${escapeHtml(c.class_code)})</option>`
       ).join('');
     }
 
@@ -900,11 +1143,11 @@ window.App = {
             <td class="p-2.5 text-center">
               <input type="checkbox" data-idx="${idx}" checked class="import-ai-item-checkbox w-4 h-4 rounded text-primary" />
             </td>
-            <td class="p-2.5 font-bold text-primary">${t.word}</td>
-            <td class="p-2.5 font-mono text-outline text-xs">${t.ipa || ''}</td>
-            <td class="p-2.5 font-medium text-on-surface">${t.meaning}</td>
-            <td class="p-2.5 text-xs text-on-surface-variant max-w-xs truncate" title="${t.example || t.definition || ''}">
-              ${t.example || t.definition || ''}
+            <td class="p-2.5 font-bold text-primary">${escapeHtml(t.word)}</td>
+            <td class="p-2.5 font-mono text-outline text-xs">${escapeHtml(t.ipa || '')}</td>
+            <td class="p-2.5 font-medium text-on-surface">${escapeHtml(t.meaning)}</td>
+            <td class="p-2.5 text-xs text-on-surface-variant max-w-xs truncate" title="${escapeHtml(t.example || t.definition || '')}">
+              ${escapeHtml(t.example || t.definition || '')}
             </td>
           </tr>
         `).join('');
@@ -943,46 +1186,54 @@ window.App = {
 
     const previewContainer = document.getElementById('import-ai-preview-container');
     const saveBtn = document.getElementById('btn-save-ai-vocab-to-db');
+    const targetClassId = Number(document.getElementById('import-ai-target-class')?.value || this.getEffectiveClassId());
+    const isHUST = this.isHUSTClass(targetClassId);
 
     try {
-      const buffer = await file.arrayBuffer();
-      const workbook = XLSX.read(buffer, { type: 'array' });
-      const firstSheetName = workbook.SheetNames[0];
-      const sheet = workbook.Sheets[firstSheetName];
-      const rawRows = XLSX.utils.sheet_to_json(sheet, { header: 1 });
+      let terms = [];
+      if (!isHUST) {
+        // Lớp thường: đọc thông minh theo tên tiêu đề cột (Word, IPA, Meaning, Example, Is_Grammar)
+        terms = await ExcelService.parseFile(file);
+      } else {
+        // Lớp HUST: cấu trúc 4 cột chuyên ngành (Terms, Nghĩa TV, Definition EN, Definition VN)
+        const buffer = await file.arrayBuffer();
+        const workbook = XLSX.read(buffer, { type: 'array' });
+        const firstSheetName = workbook.SheetNames[0];
+        const sheet = workbook.Sheets[firstSheetName];
+        const rawRows = XLSX.utils.sheet_to_json(sheet, { header: 1 });
 
-      if (!rawRows || rawRows.length === 0) {
-        showToast("File Excel không có dữ liệu!", "error");
-        return;
-      }
-
-      const terms = [];
-      rawRows.forEach((row, idx) => {
-        if (!row || !Array.isArray(row) || row.length === 0) return;
-        const col0 = String(row[0] !== undefined && row[0] !== null ? row[0] : '').trim();
-        const col1 = String(row[1] !== undefined && row[1] !== null ? row[1] : '').trim();
-        const col2 = String(row[2] !== undefined && row[2] !== null ? row[2] : '').trim();
-        const col3 = String(row[3] !== undefined && row[3] !== null ? row[3] : '').trim();
-
-        // Bỏ qua dòng tiêu đề
-        const lower0 = col0.toLowerCase();
-        if (idx === 0 && (lower0.includes('term') || lower0.includes('stt') || lower0.includes('từ vựng') || lower0.includes('word') || lower0 === '#')) {
+        if (!rawRows || rawRows.length === 0) {
+          showToast("File Excel không có dữ liệu!", "error");
           return;
         }
 
-        if (col0 && col1) {
-          terms.push({
-            id: terms.length + 1,
-            word: col0,
-            meaning: col1,
-            example: col2, // Definition (EN)
-            ipa: col3,     // Definition (VN)
-            definition_en: col2,
-            definition_vn: col3,
-            is_grammar: false
-          });
-        }
-      });
+        rawRows.forEach((row, idx) => {
+          if (!row || !Array.isArray(row) || row.length === 0) return;
+          const col0 = String(row[0] !== undefined && row[0] !== null ? row[0] : '').trim();
+          const col1 = String(row[1] !== undefined && row[1] !== null ? row[1] : '').trim();
+          const col2 = String(row[2] !== undefined && row[2] !== null ? row[2] : '').trim();
+          const col3 = String(row[3] !== undefined && row[3] !== null ? row[3] : '').trim();
+
+          // Bỏ qua dòng tiêu đề
+          const lower0 = col0.toLowerCase();
+          if (idx === 0 && (lower0.includes('term') || lower0.includes('stt') || lower0.includes('từ vựng') || lower0.includes('word') || lower0 === '#')) {
+            return;
+          }
+
+          if (col0 && col1) {
+            terms.push({
+              id: terms.length + 1,
+              word: col0,
+              meaning: col1,
+              example: col2, // Definition (EN)
+              ipa: col3,     // Definition (VN)
+              definition_en: col2,
+              definition_vn: col3,
+              is_grammar: false
+            });
+          }
+        });
+      }
 
       if (terms.length === 0) {
         showToast("Không tìm thấy dòng từ vựng hợp lệ trong file Excel!", "warning");
@@ -1001,11 +1252,11 @@ window.App = {
             <td class="p-2.5 text-center">
               <input type="checkbox" data-idx="${idx}" checked class="import-ai-item-checkbox w-4 h-4 rounded text-primary" />
             </td>
-            <td class="p-2.5 font-bold text-primary">${t.word}</td>
-            <td class="p-2.5 font-mono text-outline text-xs">${t.ipa || ''}</td>
-            <td class="p-2.5 font-medium text-on-surface">${t.meaning}</td>
-            <td class="p-2.5 text-xs text-on-surface-variant max-w-xs truncate" title="${t.example || ''}">
-              ${t.example || ''}
+            <td class="p-2.5 font-bold text-primary">${escapeHtml(t.word)}</td>
+            <td class="p-2.5 font-mono text-outline text-xs">${escapeHtml(t.ipa || '')}</td>
+            <td class="p-2.5 font-medium text-on-surface">${escapeHtml(t.meaning)}</td>
+            <td class="p-2.5 text-xs text-on-surface-variant max-w-xs truncate" title="${escapeHtml(t.example || '')}">
+              ${escapeHtml(t.example || '')}
             </td>
           </tr>
         `).join('');
@@ -1026,7 +1277,16 @@ window.App = {
   },
 
   async handleSaveImportedVocabToDatabase() {
+    if (state.currentUser?.role === 'student') {
+      showToast("Học sinh không có quyền lưu danh sách từ vựng vào lớp!", "error");
+      return;
+    }
     const targetClassId = Number(document.getElementById('import-ai-target-class')?.value || 1);
+    const allowedClasses = this.getManagedClasses(state.currentUser);
+    if (!allowedClasses.some(c => Number(c.id) === targetClassId)) {
+      showToast("Bạn không có quyền nhập từ vựng vào lớp học này!", "error");
+      return;
+    }
     const lessonVal = document.getElementById('import-ai-target-lesson')?.value;
     const targetLessonId = lessonVal ? Number(lessonVal) : null;
 
@@ -1131,7 +1391,7 @@ window.App = {
     let baseStreak = Number(studentUser.streak || 0);
 
     if (activeDates.size === 0) {
-      return baseStreak;
+      return (studentUser.last_study_date === todayStr || studentUser.last_study_date === yesterdayStr) ? baseStreak : 0;
     }
 
     // Đếm ngược từng ngày liên tục
@@ -1155,11 +1415,12 @@ window.App = {
       }
     }
 
-    if (hasToday && baseStreak > 0 && streakCount <= 1) {
+    const hadRecentBase = (studentUser.last_study_date === todayStr || studentUser.last_study_date === yesterdayStr);
+    if (hasToday && hadRecentBase && baseStreak > streakCount) {
       return baseStreak;
     }
 
-    return Math.max(streakCount, (hasToday && baseStreak > 0) ? baseStreak : streakCount);
+    return streakCount;
   },
 
   /**
@@ -1177,7 +1438,7 @@ window.App = {
       user.streak_dates.push(todayStr);
     }
 
-    const prevStreak = user.streak || 0;
+    const prevStreak = this.getStudentRealtimeStreak({ ...user, streak_dates: (user.streak_dates || []).filter(d => d !== todayStr) });
     const newStreak = Math.max(1, this.getStudentRealtimeStreak(user));
 
     user.streak = newStreak;
@@ -1192,7 +1453,8 @@ window.App = {
     }
 
     if (newStreak > prevStreak) {
-      showToast(`🔥 Tuyệt vời! Chuỗi Streak học tập của em đã tăng lên ${newStreak} ngày liên tiếp!`, "success");
+      const pronoun = user.role === 'student' ? 'em' : 'bạn';
+      showToast(`🔥 Tuyệt vời! Chuỗi Streak học tập của ${pronoun} đã tăng lên ${newStreak} ngày liên tiếp!`, "success");
     }
 
     this.render();
@@ -1456,6 +1718,8 @@ window.App = {
     state.selectedClassId = targetId;
     state.selectedClassDetailId = targetId;
     state.selectedLessonId = null;
+    state.searchQuery = '';
+    state.studentSearchQuery = '';
     this.updateStudyList();
     
     const activeClass = state.classes.find(c => c.id === state.selectedClassId);
@@ -1466,21 +1730,22 @@ window.App = {
   finishFlashcardSession() {
     if (state.flashcardStartTime) {
       const elapsedSeconds = Math.round((Date.now() - state.flashcardStartTime) / 1000);
-      if (elapsedSeconds >= 3 && state.currentUser) {
+      // Chỉ lưu phiên học & tính Streak khi người dùng thực sự đã lật hoặc chuyển ít nhất 1 thẻ
+      if (elapsedSeconds >= 3 && state.flashcardCardsViewed > 0 && state.currentUser) {
         const sessionPayload = {
           user_id: state.currentUser.id,
           user_name: state.currentUser.full_name,
-          class_id: state.selectedClassId || state.currentUser.class_id || 1,
+          class_id: this.getEffectiveClassId(),
           lesson_id: state.selectedLessonId,
           activity_type: 'flashcard',
           duration_seconds: elapsedSeconds,
-          cards_viewed: Math.max(1, state.flashcardCardsViewed),
+          cards_viewed: state.flashcardCardsViewed,
           cards_mastered: state.flashcardCardsMastered
         };
         SupabaseService.saveStudySession(sessionPayload).then(async saved => {
           if (saved) {
             state.studySessions.unshift(saved);
-            this.render(); // Ensure UI is updated
+            this.render();
           }
           await this.recordRealtimeActivity();
         });
@@ -1503,9 +1768,9 @@ window.App = {
       this.finishFlashcardSession();
     }
 
-    // Role-based restrictions: Students cannot access accounts management
-    if (state.currentUser?.role === 'student' && tabName === 'accounts') {
-      showToast("Chỉ Quản trị viên và Giáo viên mới có quyền quản lý tài khoản!", "error");
+    // Role-based restrictions: Students cannot access accounts management or batch vocab editing
+    if (state.currentUser?.role === 'student' && (tabName === 'accounts' || tabName === 'table_input')) {
+      showToast("Chỉ Quản trị viên và Giáo viên mới có quyền truy cập chức năng này!", "error");
       state.currentTab = 'dashboard';
       this.render();
       return;
@@ -1579,14 +1844,16 @@ window.App = {
 
   openBatchTableModal(lessonId = null, classId = null) {
     if (state.currentUser?.role === 'student') {
-      state.selectedClassId = Number(state.currentUser.class_id) || 1;
-    } else if (classId) {
+      showToast("Chỉ giáo viên mới có quyền nhập từ vựng vào lớp học!", "error");
+      return;
+    }
+    if (classId) {
       state.selectedClassId = Number(classId);
     } else if (state.selectedClassDetailId) {
       state.selectedClassId = Number(state.selectedClassDetailId);
     }
 
-    const currentClassId = Number(state.selectedClassId || 1);
+    const currentClassId = this.getEffectiveClassId();
     const classLessons = state.lessons.filter(l => Number(l.class_id) === currentClassId);
 
     if (lessonId) {
@@ -2058,21 +2325,31 @@ window.App = {
         return;
       }
 
-      const isStudent = state.currentUser?.role === 'student';
-      const targetClassId = isStudent 
-        ? Number(state.currentUser.class_id || 1) 
-        : (Number(document.getElementById('table-input-class')?.value) || Number(state.selectedClassDetailId) || Number(state.selectedClassId) || 1);
+      const targetClassId = Number(document.getElementById('table-input-class')?.value) || this.getEffectiveClassId();
       const isHUST = this.isHUSTClass(targetClassId);
 
-      const parsedRows = [];
-      rawRows.forEach((row, idx) => {
-        if (!row || !Array.isArray(row) || row.length === 0) return;
-        const mapped = this.mapRawCellsToVocabRow(row, idx, isHUST);
-        if (mapped) {
-          mapped.id = parsedRows.length + 1;
-          parsedRows.push(mapped);
-        }
-      });
+      let parsedRows = [];
+      if (!isHUST) {
+        const standardItems = await ExcelService.parseFile(file);
+        parsedRows = standardItems.map((it, i) => ({
+          id: i + 1,
+          word: it.word,
+          meaning: it.meaning,
+          definition_en: it.example || '',
+          definition_vn: '',
+          example: it.example || '',
+          ipa: it.ipa || ''
+        }));
+      } else {
+        rawRows.forEach((row, idx) => {
+          if (!row || !Array.isArray(row) || row.length === 0) return;
+          const mapped = this.mapRawCellsToVocabRow(row, idx, isHUST);
+          if (mapped) {
+            mapped.id = parsedRows.length + 1;
+            parsedRows.push(mapped);
+          }
+        });
+      }
 
       if (parsedRows.length === 0) {
         showToast("Không tìm thấy dòng từ vựng hợp lệ trong file Excel.", "error");
@@ -2090,10 +2367,16 @@ window.App = {
   },
 
   async saveBatchTableToSupabase() {
-    const isStudent = state.currentUser?.role === 'student';
-    const classId = isStudent 
-      ? Number(state.currentUser.class_id || 1)
-      : (Number(document.getElementById('table-input-class')?.value) || Number(state.selectedClassDetailId) || Number(state.selectedClassId) || 1);
+    if (state.currentUser?.role === 'student') {
+      showToast("Chỉ giáo viên mới có quyền lưu từ vựng vào lớp học!", "error");
+      return;
+    }
+    const classId = Number(document.getElementById('table-input-class')?.value) || this.getEffectiveClassId();
+    const allowedClasses = this.getManagedClasses(state.currentUser);
+    if (!allowedClasses.some(c => Number(c.id) === classId)) {
+      showToast("Bạn không có quyền thêm từ vựng vào lớp học này!", "error");
+      return;
+    }
     const lessonVal = document.getElementById('table-input-lesson')?.value;
     const lessonId = lessonVal ? Number(lessonVal) : (state.selectedLessonId || null);
 
@@ -2107,12 +2390,19 @@ window.App = {
 
     // Đối với lớp HUST: Lưu trực tiếp 4 cột không cần qua Gemini AI
     if (isHUST) {
+      const missingMeaningCount = validRows.filter(r => !r.meaning || !r.meaning.trim()).length;
+      const rowsWithMeaning = validRows.filter(r => r.meaning && r.meaning.trim());
+      if (rowsWithMeaning.length === 0) {
+        showToast("Vui lòng nhập đầy đủ cả Terms và Nghĩa tiếng Việt!", "error");
+        return;
+      }
+
       state.isSavingBatchTable = true;
-      state.batchSaveProgressText = `Đang lưu trực tiếp ${validRows.length} thuật ngữ chuyên ngành vào Supabase...`;
+      state.batchSaveProgressText = `Đang lưu trực tiếp ${rowsWithMeaning.length} thuật ngữ chuyên ngành vào Supabase...`;
       this.render();
 
       try {
-        const directRows = validRows.map(r => ({
+        const directRows = rowsWithMeaning.map(r => ({
           word: (r.word || '').trim(),
           meaning: (r.meaning || '').trim(),
           example: (r.definition_en || r.example || '').trim(), // definition (en)
@@ -2122,7 +2412,8 @@ window.App = {
 
         const inserted = await SupabaseService.bulkInsertVocabulary(directRows, classId, lessonId);
 
-        showToast(`Đã lưu thành công ${inserted.length} thuật ngữ chuyên ngành vào Lớp học! 🎉`, "success");
+        const skippedNote = missingMeaningCount > 0 ? ` (Đã bỏ qua ${missingMeaningCount} dòng thiếu nghĩa tiếng Việt)` : '';
+        showToast(`Đã lưu thành công ${inserted.length} thuật ngữ chuyên ngành vào Lớp học!${skippedNote} 🎉`, "success");
         
         state.batchTableRows = [
           { id: 1, word: "", meaning: "", definition_en: "", definition_vn: "", example: "", ipa: "" },
@@ -2138,7 +2429,7 @@ window.App = {
 
         await this.loadAllData();
         if (state.selectedClassDetailId) {
-          this.switchTab('class_detail');
+          this.openClassDetail(classId, 'vocabulary');
         } else {
           this.switchTab('vocabulary');
         }
@@ -2185,7 +2476,7 @@ window.App = {
 
       await this.loadAllData();
       if (state.selectedClassDetailId) {
-        this.switchTab('class_detail');
+        this.openClassDetail(classId, 'vocabulary');
       } else {
         this.switchTab('vocabulary');
       }
@@ -2295,22 +2586,27 @@ window.App = {
 
   openCreateLessonModal(targetClassId = null) {
     try {
+      if (state.currentUser?.role === 'student') {
+        showToast("Chỉ giáo viên mới có quyền tạo bài học mới!", "error");
+        return;
+      }
       const modal = document.getElementById('create-lesson-modal');
       if (!modal) {
         showToast("Không tìm thấy giao diện tạo bài học!", "error");
         return;
       }
       const classSelect = document.getElementById('modal-lesson-class');
-      const isStudent = state.currentUser?.role === 'student';
       const allowedClasses = this.getManagedClasses(state.currentUser);
       
-      const effectiveClassId = Number(targetClassId || state.selectedClassDetailId || state.selectedClassId || state.currentUser?.class_id || (state.classes[0]?.id || 1));
+      let effectiveClassId = Number(targetClassId || state.selectedClassDetailId || this.getEffectiveClassId());
+      if (!allowedClasses.some(c => Number(c.id) === effectiveClassId) && allowedClasses.length > 0) {
+        effectiveClassId = Number(allowedClasses[0].id);
+      }
 
       if (classSelect) {
-        const availableClasses = (isStudent && allowedClasses.length > 0) ? allowedClasses : state.classes;
         classSelect.disabled = false;
-        classSelect.innerHTML = availableClasses.map(c => 
-          `<option value="${c.id}" ${Number(c.id) === effectiveClassId ? 'selected' : ''}>${c.name}</option>`
+        classSelect.innerHTML = allowedClasses.map(c => 
+          `<option value="${c.id}" ${Number(c.id) === effectiveClassId ? 'selected' : ''}>${escapeHtml(c.name)}</option>`
         ).join('');
       }
 
@@ -2330,8 +2626,17 @@ window.App = {
   async handleCreateLesson(e) {
     try {
       e.preventDefault();
+      if (state.currentUser?.role === 'student') {
+        showToast("Chỉ giáo viên mới có quyền tạo bài học mới!", "error");
+        return;
+      }
       const classSelect = document.getElementById('modal-lesson-class');
-      const classId = Number(classSelect?.value || state.selectedClassDetailId || state.selectedClassId || state.currentUser?.class_id || 1);
+      const classId = Number(classSelect?.value || state.selectedClassDetailId || this.getEffectiveClassId());
+      const allowedClasses = this.getManagedClasses(state.currentUser);
+      if (!allowedClasses.some(c => Number(c.id) === classId)) {
+        showToast("Bạn không có quyền tạo bài học cho lớp này!", "error");
+        return;
+      }
       const title = document.getElementById('input-lesson-title')?.value.trim();
       if (!title) {
         showToast("Vui lòng nhập tên bài học!", "error");
@@ -2439,15 +2744,15 @@ window.App = {
                       <td class="p-3.5 text-center text-outline font-mono">${idx + 1}</td>
                       <td class="p-3.5">
                         <div class="flex items-center gap-2">
-                          <span class="font-bold text-primary text-sm">${w.word}</span>
-                          <button onclick="App.speakWord('${w.word}')" class="w-7 h-7 rounded-full bg-primary/10 text-primary hover:bg-primary hover:text-white flex items-center justify-center transition-colors" title="Phát âm">
+                          <span class="font-bold text-primary text-sm">${escapeHtml(w.word)}</span>
+                          <button onclick="App.speakWord('${escapeJsString(w.word)}')" class="w-7 h-7 rounded-full bg-primary/10 text-primary hover:bg-primary hover:text-white flex items-center justify-center transition-colors" title="Phát âm">
                             <span class="material-symbols-outlined text-base">volume_up</span>
                           </button>
                         </div>
                       </td>
-                      <td class="p-3.5 font-semibold text-on-surface">${w.meaning || ''}</td>
-                      <td class="p-3.5 text-on-surface-variant font-medium leading-relaxed">${w.example || ''}</td>
-                      <td class="p-3.5 text-on-surface-variant italic text-[11px] leading-relaxed">${w.ipa || ''}</td>
+                      <td class="p-3.5 font-semibold text-on-surface">${escapeHtml(w.meaning || '')}</td>
+                      <td class="p-3.5 text-on-surface-variant font-medium leading-relaxed">${escapeHtml(w.example || '')}</td>
+                      <td class="p-3.5 text-on-surface-variant italic text-[11px] leading-relaxed">${escapeHtml(w.ipa || '')}</td>
                     </tr>
                   `).join('')}
                 </tbody>
@@ -2474,15 +2779,15 @@ window.App = {
                       <td class="p-3.5 text-center text-outline font-mono">${idx + 1}</td>
                       <td class="p-3.5">
                         <div class="flex items-center gap-2">
-                          <span class="font-bold text-primary text-sm">${w.word}</span>
-                          <button onclick="App.speakWord('${w.word}')" class="w-7 h-7 rounded-full bg-primary/10 text-primary hover:bg-primary hover:text-white flex items-center justify-center transition-colors" title="Phát âm">
+                          <span class="font-bold text-primary text-sm">${escapeHtml(w.word)}</span>
+                          <button onclick="App.speakWord('${escapeJsString(w.word)}')" class="w-7 h-7 rounded-full bg-primary/10 text-primary hover:bg-primary hover:text-white flex items-center justify-center transition-colors" title="Phát âm">
                             <span class="material-symbols-outlined text-base">volume_up</span>
                           </button>
                         </div>
                       </td>
-                      <td class="p-3.5 text-outline font-mono text-[11px]">${w.ipa || ''}</td>
-                      <td class="p-3.5 font-semibold text-on-surface">${w.meaning || ''}</td>
-                      <td class="p-3.5 text-on-surface-variant italic leading-relaxed">${w.example || ''}</td>
+                      <td class="p-3.5 text-outline font-mono text-[11px]">${escapeHtml(w.ipa || '')}</td>
+                      <td class="p-3.5 font-semibold text-on-surface">${escapeHtml(w.meaning || '')}</td>
+                      <td class="p-3.5 text-on-surface-variant italic leading-relaxed">${escapeHtml(w.example || '')}</td>
                     </tr>
                   `).join('')}
                 </tbody>
@@ -2629,8 +2934,13 @@ window.App = {
     let requestedCount = combinedVocab.length;
     if (countType === 'custom') {
       const input = document.getElementById('multi-quiz-custom-count');
-      const val = parseInt(input?.value || '20', 10);
-      requestedCount = Math.min(combinedVocab.length, Math.max(5, val));
+      const val = parseInt(input?.value || '', 10);
+      if (isNaN(val) || val < 1) {
+        showToast("Vui lòng nhập số lượng câu hỏi hợp lệ (ít nhất 1 câu)!", "warning");
+        input?.focus();
+        return;
+      }
+      requestedCount = Math.min(combinedVocab.length, val);
     }
 
     // Tạo mã phiên thi session_code: KIỂM TRA TỔNG HỢP: [Danh sách bài học]
@@ -2648,7 +2958,11 @@ window.App = {
   // =========================================================================
 
   openCreateVocabularyModal(preselectedLessonId = null, preselectedClassId = null) {
-    const isStudent = state.currentUser?.role === 'student';
+    if (state.currentUser?.role === 'student') {
+      showToast("Chỉ giáo viên mới có quyền thêm từ vựng vào lớp học!", "error");
+      return;
+    }
+    const isStudent = false;
     const isAssistant = state.currentUser?.role === 'assistant_teacher';
     const allowedClasses = this.getManagedClasses(state.currentUser);
 
@@ -2830,10 +3144,16 @@ window.App = {
 
   async handleCreateSingleVocabulary(e) {
     e.preventDefault();
-    const isStudent = state.currentUser?.role === 'student';
-    const classId = isStudent 
-      ? Number(state.currentUser.class_id || 1)
-      : Number(document.getElementById('input-vocab-class')?.value || state.selectedClassDetailId || state.selectedClassId || 1);
+    if (state.currentUser?.role === 'student') {
+      showToast("Chỉ giáo viên mới có quyền thêm từ vựng vào lớp học!", "error");
+      return;
+    }
+    const classId = Number(document.getElementById('input-vocab-class')?.value || state.selectedClassDetailId || this.getEffectiveClassId());
+    const allowedClasses = this.getManagedClasses(state.currentUser);
+    if (!allowedClasses.some(c => Number(c.id) === classId)) {
+      showToast("Bạn không có quyền thêm từ vựng vào lớp học này!", "error");
+      return;
+    }
     const lessonVal = document.getElementById('input-vocab-lesson')?.value;
     const lessonId = lessonVal ? Number(lessonVal) : (state.selectedLessonId || null);
     const word = document.getElementById('input-vocab-word')?.value?.trim();
@@ -2889,6 +3209,10 @@ window.App = {
   },
 
   openEditVocabularyModal(vocabId) {
+    if (state.currentUser?.role === 'student') {
+      showToast("Chỉ giáo viên mới có quyền chỉnh sửa từ vựng!", "error");
+      return;
+    }
     const item = state.vocabulary.find(v => Number(v.id) === Number(vocabId));
     if (!item) {
       showToast("Không tìm thấy từ vựng này!", "error");
@@ -3006,6 +3330,10 @@ window.App = {
 
   async handleSaveEditVocabulary(e) {
     e.preventDefault();
+    if (state.currentUser?.role === 'student') {
+      showToast("Chỉ giáo viên mới có quyền chỉnh sửa từ vựng!", "error");
+      return;
+    }
     const id = Number(document.getElementById('input-edit-vocab-id')?.value);
     const lessonVal = document.getElementById('input-edit-vocab-lesson')?.value;
     const lessonId = (lessonVal && !isNaN(Number(lessonVal))) ? Number(lessonVal) : null;
@@ -3013,7 +3341,8 @@ window.App = {
     const meaning = document.getElementById('input-edit-vocab-meaning')?.value?.trim();
     const ipa = document.getElementById('input-edit-vocab-ipa')?.value?.trim() || "";
     const definition = document.getElementById('input-edit-vocab-definition')?.value?.trim() || "";
-    const exVal = document.getElementById('input-edit-vocab-example')?.value?.trim();
+    const exInputEl = document.getElementById('input-edit-vocab-example');
+    const exVal = exInputEl ? exInputEl.value.trim() : undefined;
     const isGrammar = Boolean(document.getElementById('input-edit-vocab-is-grammar')?.checked);
 
     if (!id || !word || !meaning) {
@@ -3025,10 +3354,10 @@ window.App = {
     const targetClass = state.classes.find(c => Number(c.id) === Number(currentItem?.class_id));
     const isHUSTOrChild = Boolean(targetClass && (targetClass.category === 'HUST' || targetClass.category === 'HUST_CHILD' || targetClass.id === 11 || targetClass.parent_id === 11));
 
-    // If HUST class, example is the definition. If normal class, use input-edit-vocab-example or retain existing!
+    // Cho phép người dùng xóa trắng ô ví dụ/định nghĩa khi chủ động sửa
     const example = isHUSTOrChild 
-      ? (definition || currentItem?.example || "") 
-      : (exVal !== undefined && exVal !== "" ? exVal : (currentItem?.example || ""));
+      ? definition
+      : (exVal !== undefined ? exVal : (currentItem?.example || ""));
 
     try {
       const payloadToUpdate = {
@@ -3071,11 +3400,17 @@ window.App = {
     }
   },
 
-  async deleteVocabulary(id, word) {
-    if (!confirm(`Bạn có chắc chắn muốn xóa từ "${word}" khỏi lớp học này?`)) return;
+  async deleteVocabulary(id, word = null) {
+    if (state.currentUser?.role === 'student') {
+      showToast("Chỉ giáo viên mới có quyền xóa từ vựng!", "error");
+      return;
+    }
+    const found = state.vocabulary.find(v => Number(v.id) === Number(id));
+    const displayWord = word || found?.word || `#${id}`;
+    if (!confirm(`Bạn có chắc chắn muốn xóa từ "${displayWord}" khỏi lớp học này?`)) return;
     try {
       await SupabaseService.deleteVocabulary(id);
-      showToast(`Đã xóa từ "${word}" thành công!`, "success");
+      showToast(`Đã xóa từ "${displayWord}" thành công!`, "success");
       await this.loadAllData();
       this.render();
     } catch (e) {
@@ -3142,7 +3477,7 @@ window.App = {
                   <div class="flex items-center justify-between mb-1.5">
                     <span class="font-bold ${d.is_correct ? 'text-green-800' : 'text-red-800'} flex items-center gap-1.5">
                       <span class="material-symbols-outlined text-base">${d.is_correct ? 'check_circle' : 'cancel'}</span>
-                      <span>Câu ${idx + 1}: <strong>${wordText}</strong> ${meaningText ? `(${meaningText})` : ''}</span>
+                      <span>Câu ${idx + 1}: <strong>${escapeHtml(wordText)}</strong> ${meaningText ? `(${escapeHtml(meaningText)})` : ''}</span>
                     </span>
                     <span class="font-mono text-[11px] px-2 py-0.5 rounded-full ${d.is_correct ? 'bg-green-100 text-green-800 font-bold' : 'bg-red-100 text-red-800 font-bold'}">
                       ${d.is_correct ? 'ĐÚNG' : 'SAI'}
@@ -3151,11 +3486,11 @@ window.App = {
                   <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-2 pt-2 border-t border-outline-variant/20">
                     <div>
                       <span class="text-outline text-[11px] block">Học sinh trả lời:</span>
-                      <p class="font-mono font-bold ${d.is_correct ? 'text-green-700' : 'text-red-600'}">${d.user_answer || '(bỏ trống)'}</p>
+                      <p class="font-mono font-bold ${d.is_correct ? 'text-green-700' : 'text-red-600'}">${escapeHtml(d.user_answer || '(bỏ trống)')}</p>
                     </div>
                     <div>
                       <span class="text-outline text-[11px] block">Đáp án chính xác:</span>
-                      <p class="font-mono font-bold text-green-800">${d.correct_answer || (d.vocabulary ? d.vocabulary.word : '--')}</p>
+                      <p class="font-mono font-bold text-green-800">${escapeHtml(d.correct_answer || (d.vocabulary ? d.vocabulary.word : '--'))}</p>
                     </div>
                   </div>
                 </div>
@@ -3179,6 +3514,9 @@ window.App = {
 
   flipFlashcard() {
     state.flashcardFlipped = !state.flashcardFlipped;
+    if (state.flashcardFlipped && state.flashcardCardsViewed === 0) {
+      state.flashcardCardsViewed = 1;
+    }
     const cardEl = document.getElementById('main-flashcard');
     if (cardEl) {
       if (state.flashcardFlipped) {
@@ -3189,6 +3527,45 @@ window.App = {
     }
   },
 
+  reviewLaterFlashcard() {
+    if (state.studyList.length === 0) return;
+    state.flashcardCardsViewed = (state.flashcardCardsViewed || 0) + 1;
+    const currentWord = state.studyList[state.flashcardIndex];
+
+    if (currentWord) {
+      // Xóa khỏi danh sách đã thuộc nếu trước đó từng đánh dấu
+      if (state.knownWords.has(currentWord.id)) {
+        state.knownWords.delete(currentWord.id);
+        this.saveKnownWords();
+      }
+      if (!state.flashcardReviewIds) state.flashcardReviewIds = new Set();
+      state.flashcardReviewIds.add(currentWord.id);
+
+      // Đưa thẻ này quay lại cuối vòng ôn (nếu bộ từ có > 1 thẻ và phần cuối chưa phải chính thẻ đó)
+      const lastItem = state.studyList[state.studyList.length - 1];
+      if (!lastItem || lastItem.id !== currentWord.id || state.studyList.length === 1) {
+        state.studyList.push({ ...currentWord, _isReviewCard: true });
+      }
+      showToast(`Đã đưa "${currentWord.word}" vào cuối vòng để ôn lại!`, "info");
+    }
+
+    state.flashcardFlipped = false;
+    const cardEl = document.getElementById('main-flashcard');
+    if (cardEl) cardEl.classList.remove('is-flipped');
+
+    if (state.flashcardIndex < state.studyList.length - 1) {
+      state.flashcardIndex += 1;
+    } else {
+      state.flashcardIndex = 0;
+    }
+    this.render();
+
+    const newWord = state.studyList[state.flashcardIndex];
+    if (newWord && newWord.word) {
+      setTimeout(() => this.speakWord(newWord.word), 50);
+    }
+  },
+
   nextFlashcard(isKnown = false) {
     if (state.studyList.length === 0) return;
     state.flashcardCardsViewed = (state.flashcardCardsViewed || 0) + 1;
@@ -3196,6 +3573,8 @@ window.App = {
     const currentWord = state.studyList[state.flashcardIndex];
     if (isKnown && currentWord) {
       state.knownWords.add(currentWord.id);
+      this.saveKnownWords();
+      if (state.flashcardReviewIds) state.flashcardReviewIds.delete(currentWord.id);
       state.flashcardCardsMastered = (state.flashcardCardsMastered || 0) + 1;
     }
 
@@ -3206,9 +3585,13 @@ window.App = {
     if (state.flashcardIndex < state.studyList.length - 1) {
       state.flashcardIndex += 1;
     } else {
-      showToast(`Chúc mừng em đã hoàn thành toàn bộ ${state.studyList.length} thẻ từ vựng của lớp! 🎉`, "success");
+      const uniqueCount = new Set(state.studyList.map(w => w.id)).size;
+      const pronoun = state.currentUser?.role === 'student' ? 'em' : 'bạn';
+      showToast(`Chúc mừng ${pronoun} đã hoàn thành vòng ôn ${uniqueCount} từ vựng! 🎉`, "success");
       this.finishFlashcardSession();
+      this.updateStudyList();
       state.flashcardIndex = 0;
+      state.flashcardStartTime = Date.now();
     }
     this.render();
 
@@ -3242,7 +3625,8 @@ window.App = {
   // =========================================================================
 
   startRandomClassQuiz() {
-    const classVocab = state.vocabulary.filter(v => v.class_id === Number(state.selectedClassId));
+    const targetClassId = this.getEffectiveClassId();
+    const classVocab = state.vocabulary.filter(v => Number(v.class_id) === targetClassId);
     if (classVocab.length === 0) {
       showToast("Lớp học này chưa có từ vựng để kiểm tra!", "error");
       return;
@@ -3254,7 +3638,24 @@ window.App = {
     if (isNaN(num) || num <= 0) {
       num = Math.min(maxWords, 10);
     }
-    this.startNewQuiz(null, true, num);
+    this.startNewQuiz(null, true, Math.min(maxWords, num));
+  },
+
+  async retryWrongQuizQuestions() {
+    const res = state.lastQuizResult;
+    if (!res || !Array.isArray(res.details)) {
+      showToast("Không có dữ liệu bài thi gần nhất!", "warning");
+      return;
+    }
+    const wrongWordIds = Array.from(new Set(
+      res.details.filter(d => !d.is_correct && d.word_id).map(d => Number(d.word_id))
+    ));
+    let wrongVocab = state.vocabulary.filter(v => wrongWordIds.includes(Number(v.id)));
+    if (wrongVocab.length === 0) {
+      showToast("Không tìm thấy từ làm sai để ôn lại!", "info");
+      return;
+    }
+    await this.startNewQuiz(null, true, wrongVocab.length, wrongVocab, `ÔN LẠI ${wrongVocab.length} TỪ LÀM SAI`);
   },
 
   async startNewQuiz(lessonId = null, isRandom = false, requestedNumQuestions = null, customVocabList = null, customSessionCode = null) {
@@ -3263,7 +3664,7 @@ window.App = {
       return;
     }
 
-    const targetClassId = Number(state.selectedClassDetailId || state.selectedClassId || state.currentUser?.class_id || 1);
+    const targetClassId = Number(state.selectedClassDetailId || this.getEffectiveClassId());
     const classVocab = state.vocabulary.filter(v => Number(v.class_id) === targetClassId);
     
     let targetVocab = customVocabList ? [...customVocabList] : classVocab;
@@ -3276,13 +3677,17 @@ window.App = {
     state.quizLessonId = (lessonId && !isRandom && !customVocabList) ? Number(lessonId) : null;
     state.quizIsRandom = Boolean(isRandom) || (!lessonId && !customVocabList);
     state.quizRequestedCount = requestedNumQuestions ? Number(requestedNumQuestions) : null;
+    state.isSubmittingQuiz = false;
 
     let sessionCode = customSessionCode || "";
 
     if (!sessionCode) {
       if (state.quizLessonId && !state.quizIsRandom) {
         targetVocab = classVocab.filter(v => Number(v.lesson_id) === Number(state.quizLessonId));
-        if (targetVocab.length === 0) targetVocab = classVocab;
+        if (targetVocab.length === 0) {
+          showToast("Bài học này chưa có từ vựng nào để kiểm tra!", "error");
+          return;
+        }
         const lesson = (state.lessons || []).find(l => Number(l.id) === Number(state.quizLessonId));
         const lessonTitle = lesson ? lesson.title : `Bài học #${state.quizLessonId}`;
         sessionCode = lessonTitle;
@@ -3294,15 +3699,16 @@ window.App = {
 
     state.quizSessionCode = sessionCode;
 
-    const testTypeLabel = sessionCode;
-    showToast(`Đang tạo bài kiểm tra: ${testTypeLabel}...`, "info");
-    
     const isHust = this.isHUSTClass(targetClassId);
     let questions = [];
 
     if (isHust) {
-      // YÊU CẦU 5: HUST2026_SƠN kiểm tra bài học: Hiện Definition (EN), học sinh nhập chính xác Terms.
-      let vocabToTest = [...targetVocab];
+      // HUST: chỉ lấy các thuật ngữ có Definition (EN) hoặc Nghĩa tiếng Việt (không làm lộ đáp án v.word)
+      let vocabToTest = targetVocab.filter(v => (v.example && v.example.trim()) || (v.meaning && v.meaning.trim()));
+      if (vocabToTest.length === 0) {
+        showToast("Các thuật ngữ chưa có Definition (EN) hoặc Nghĩa tiếng Việt để tạo đề kiểm tra!", "error");
+        return;
+      }
       // Xáo trộn từ vựng (Fisher-Yates)
       for (let i = vocabToTest.length - 1; i > 0; i--) {
         const j = Math.floor(Math.random() * (i + 1));
@@ -3319,17 +3725,20 @@ window.App = {
         meaning: v.meaning,
         definition_en: v.example || '',
         definition_vn: v.ipa || '',
-        question: v.example || (v.meaning ? `Định nghĩa: ${v.meaning}` : `Thuật ngữ: ${v.word}`),
+        question: (v.example && v.example.trim()) ? v.example.trim() : `Định nghĩa (tiếng Việt): ${v.meaning}`,
         correct_answer: (v.word || '').trim(),
         word_id: v.id,
-        explanation: `${v.word}: ${v.meaning || ''} | ${v.example || ''}`
+        explanation: `${v.word}: ${v.meaning || ''}${v.example ? ` | ${v.example}` : ''}`
       }));
     } else {
       let numQuestions = state.quizIsRandom 
         ? (requestedNumQuestions && requestedNumQuestions > 0 ? Math.min(targetVocab.length, requestedNumQuestions) : Math.min(targetVocab.length, 10)) 
         : targetVocab.length;
-      questions = await GeminiService.generateMultiFormatQuiz(targetVocab, numQuestions);
+      // Truyền thêm classVocab làm pool đáp án nhiễu khi bài học ít hơn 4 từ
+      questions = await GeminiService.generateMultiFormatQuiz(targetVocab, numQuestions, classVocab);
     }
+
+    showToast(`Đang tạo bài kiểm tra: ${sessionCode}...`, "info");
     
     state.currentQuiz = questions.map(q => ({
       ...q,
@@ -3374,27 +3783,35 @@ window.App = {
     const currentQ = state.currentQuiz[state.quizIndex];
     if (!currentQ || currentQ.is_checked) return;
 
+    const isMultipleChoice = currentQ.type.startsWith('multiple_choice') || currentQ.type === 'multiple_choice';
+    if (isMultipleChoice) {
+      if (currentQ.user_answer === "" || currentQ.user_answer === undefined || currentQ.user_answer === null) {
+        showToast("Vui lòng chọn 1 đáp án trước khi kiểm tra!", "warning");
+        return;
+      }
+    } else {
+      const rawTyping = String(currentQ.user_answer || "").trim();
+      if (!rawTyping) {
+        showToast("Vui lòng nhập đáp án trước khi kiểm tra!", "warning");
+        document.getElementById('quiz-text-input')?.focus();
+        return;
+      }
+    }
+
     let isCorrect = false;
 
     if (currentQ.type === 'hust_def_to_term') {
-      const userText = cleanString(currentQ.user_answer || '').trim().toLowerCase();
-      const expectedText = cleanString(currentQ.correct_answer || currentQ.word || '').trim().toLowerCase();
+      const userText = cleanString(currentQ.user_answer || '');
+      const expectedText = cleanString(currentQ.correct_answer || currentQ.word || '');
       isCorrect = userText.length > 0 && userText === expectedText;
     } else if (currentQ.type === 'type_en') {
       const userText = cleanString(currentQ.user_answer);
       const expectedText = cleanString(currentQ.word);
       isCorrect = userText.length > 0 && userText === expectedText;
     } else if (currentQ.type === 'type_vi') {
-      const userText = cleanString(currentQ.user_answer);
-      const expectedText = cleanString(currentQ.meaning);
-      isCorrect = userText.length > 0 && (
-        userText === expectedText || 
-        expectedText.includes(userText) || 
-        userText.includes(expectedText) ||
-        userText.split(" ").filter(w => expectedText.includes(w)).length >= Math.max(1, Math.floor(expectedText.split(" ").length * 0.5))
-      );
+      isCorrect = gradeVietnameseAnswer(currentQ.user_answer, currentQ.meaning);
     } else {
-      isCorrect = currentQ.user_answer !== "" && Number(currentQ.user_answer) === Number(currentQ.correct_index);
+      isCorrect = Number(currentQ.user_answer) === Number(currentQ.correct_index);
     }
 
     currentQ.is_checked = true;
@@ -3431,6 +3848,8 @@ window.App = {
   },
 
   async submitQuiz() {
+    if (state.isSubmittingQuiz) return;
+    state.isSubmittingQuiz = true;
     if (state.quizTimerInterval) clearInterval(state.quizTimerInterval);
 
     let correct = 0;
@@ -3466,13 +3885,13 @@ window.App = {
     const total = state.currentQuiz.length;
     const scorePct = total > 0 ? Math.round((correct / total) * 100) : 0;
 
-    const targetClassId = Number(state.selectedClassDetailId || state.selectedClassId || state.currentUser?.class_id || 1);
+    const targetClassId = Number(state.selectedClassDetailId || this.getEffectiveClassId());
     const studentName = state.currentUser?.full_name || state.currentUser?.name || '';
     const studentId = state.currentUser?.id || null;
 
     let finalSessionCode = state.quizSessionCode;
     let lessonTitle = "";
-    if (state.quizSessionCode && state.quizSessionCode.startsWith('KIỂM TRA TỔNG HỢP')) {
+    if (state.quizSessionCode && (state.quizSessionCode.startsWith('KIỂM TRA TỔNG HỢP') || state.quizSessionCode.startsWith('ÔN LẠI'))) {
       finalSessionCode = state.quizSessionCode;
     } else if (state.quizLessonId && !state.quizIsRandom) {
       const lesson = (state.lessons || []).find(l => Number(l.id) === Number(state.quizLessonId));
@@ -3507,22 +3926,6 @@ window.App = {
 
     try {
       const savedSession = await SupabaseService.saveTestSession(sessionRecord, details);
-      try {
-        await SupabaseService.saveStudySession({
-          user_id: state.currentUser?.id || "guest",
-          user_name: state.currentUser?.name || state.currentUser?.full_name || 'Học sinh',
-          class_id: targetClassId,
-          lesson_id: state.quizIsRandom ? null : state.quizLessonId,
-          activity_type: 'quiz',
-          duration_seconds: state.quizTimer || 0,
-          cards_viewed: total,
-          cards_mastered: correct,
-          score: scorePct
-        });
-      } catch (e) {
-        console.warn("Save study_session from quiz:", e);
-      }
-
       state.lastQuizResult = {
         ...sessionRecord,
         id: savedSession.id,
@@ -3533,22 +3936,11 @@ window.App = {
       this.switchTab('quiz_result');
     } catch (err) {
       console.error(err);
-      try {
-        await SupabaseService.saveStudySession({
-          user_id: state.currentUser?.id || "guest",
-          user_name: state.currentUser?.name || state.currentUser?.full_name || 'Học sinh',
-          class_id: targetClassId,
-          lesson_id: state.selectedLessonId ? Number(state.selectedLessonId) : null,
-          activity_type: 'quiz',
-          duration_seconds: state.quizTimer || 0,
-          cards_viewed: total,
-          cards_mastered: correct,
-          score: scorePct
-        });
-      } catch (e) {}
       state.lastQuizResult = { ...sessionRecord, details };
       await this.recordRealtimeActivity();
       this.switchTab('quiz_result');
+    } finally {
+      state.isSubmittingQuiz = false;
     }
   },
 
@@ -3577,7 +3969,9 @@ window.App = {
       console.error("Gemini Tutor Error:", err);
       state.chatMessages.push({
         sender: 'bot',
-        text: `Chào bạn! Mình nhận thấy câu hỏi "${userText}" rất hay. Để mình phân tích chi tiết: ${err.message?.includes("403") || err.message?.includes("key") ? "Vui lòng kiểm tra lại cấu hình GEMINI_API_KEY trong hệ thống nhé!" : "Bạn hãy thử hỏi lại hoặc nêu rõ câu bài tập cần mình hướng dẫn nhé!"}`
+        text: err.message?.includes("GEMINI_API_KEY") || err.message?.includes("403")
+          ? "Hiện Gia Sư AI chưa kết nối được do chưa cấu hình GEMINI_API_KEY (hoặc mất kết nối máy chủ). Vui lòng liên hệ Giáo viên/Host để kiểm tra trong mục Cài đặt hệ thống."
+          : `Hiện không thể kết nối tới Gia Sư AI (${err.message || 'lỗi mạng'}). Bạn vui lòng thử lại sau nhé!`
       });
     } finally {
       state.isTutorTyping = false;
@@ -3698,17 +4092,19 @@ window.App = {
     const mainContainer = document.getElementById('app-root');
     if (!mainContainer) return;
 
-    // Toggle Sidebar & Header visibility depending on login state
+    // Toggle Sidebar, Header & Footer visibility depending on login state
     const sidebar = document.getElementById('app-sidebar');
     const header = document.querySelector('header');
     const mobileNav = document.getElementById('mobile-bottom-nav');
     const backdrop = document.getElementById('sidebar-backdrop');
+    const footer = document.getElementById('app-footer');
 
     if (!state.currentUser) {
       if (sidebar) sidebar.classList.add('hidden');
       if (header) header.classList.add('hidden');
       if (mobileNav) mobileNav.classList.add('hidden');
       if (backdrop) backdrop.classList.add('hidden');
+      if (footer) footer.classList.add('hidden');
       mainContainer.parentElement.classList.remove('lg:ml-72');
       mainContainer.innerHTML = this.renderLoginView();
       return;
@@ -3716,35 +4112,16 @@ window.App = {
       if (sidebar) sidebar.classList.remove('hidden');
       if (header) header.classList.remove('hidden');
       if (mobileNav) mobileNav.classList.remove('hidden');
+      if (footer) footer.classList.remove('hidden');
       mainContainer.parentElement.classList.add('lg:ml-72');
     }
 
-    // Role-based sidebar menu items filtering
+    // Role-based sidebar menu items & labels
     this.updateSidebarNavigationUI();
-
-    // Update active nav indicators in Desktop/Drawer Sidebar
-    document.querySelectorAll('[data-nav-tab]').forEach(el => {
-      const tab = el.getAttribute('data-nav-tab');
-      if (tab === state.currentTab) {
-        el.classList.add('bg-primary-container', 'text-on-primary-container', 'font-bold', 'shadow-sm');
-        el.classList.remove('text-on-surface-variant');
-      } else {
-        el.classList.remove('bg-primary-container', 'text-on-primary-container', 'font-bold', 'shadow-sm');
-        el.classList.add('text-on-surface-variant');
-      }
-    });
-
-    // Update active nav indicators in Mobile Bottom Navigation
-    document.querySelectorAll('[data-mobile-tab]').forEach(el => {
-      const tab = el.getAttribute('data-mobile-tab');
-      if (tab === state.currentTab) {
-        el.classList.add('text-primary', 'font-bold');
-        el.classList.remove('text-on-surface-variant');
-      } else {
-        el.classList.remove('text-primary', 'font-bold');
-        el.classList.add('text-on-surface-variant');
-      }
-    });
+    const sidebarVocabLabel = document.getElementById('sidebar-vocab-label');
+    if (sidebarVocabLabel) {
+      sidebarVocabLabel.textContent = state.currentUser.role === 'student' ? 'Kho Từ Vựng (Lớp Em)' : 'Kho Từ Vựng';
+    }
 
     // Update persistent top-left back button visibility
     const backBtn = document.getElementById('global-header-back-btn');
@@ -3759,10 +4136,11 @@ window.App = {
     // Update breadcrumbs
     const breadcrumbPage = document.getElementById('breadcrumb-current-page');
     if (breadcrumbPage) {
-      const activeClass = state.classes.find(c => c.id === state.selectedClassId);
+      const activeClass = state.classes.find(c => Number(c.id) === Number(state.selectedClassId));
       const titles = {
         dashboard: 'Trang Chủ',
         classes: state.selectedClassDetailId ? (activeClass?.name || 'Chi Tiết Lớp Học') : 'Lớp Học & Chuyên Đề',
+        class_detail: activeClass?.name || 'Chi Tiết Lớp Học',
         accounts: 'Quản Lý Tài Khoản',
         flashcards: `Flashcard 3D • ${activeClass?.name || ''}`,
         quiz: `Luyện Đề Thi • ${activeClass?.name || ''}`,
@@ -3770,6 +4148,7 @@ window.App = {
         table_input: `Bảng Nhập Từ • ${activeClass?.name || ''}`,
         vocabulary: `Kho Từ Vựng • ${activeClass?.name || ''}`,
         seee_study: `Thuật Ngữ Chuyên Ngành • ${activeClass?.name || 'HUST'}`,
+        reports: 'Báo Cáo Học Tập',
         tutor: 'Gia Sư AI Quang Son',
         settings: 'Cài Đặt Hệ Thống'
       };
@@ -3779,10 +4158,9 @@ window.App = {
     const viewRenderers = {
       dashboard: this.renderDashboardView,
       classes: this.renderClassesView,
-      class_detail: this.renderClassDetailView,
+      class_detail: () => this.renderClassDetailView(state.selectedClassDetailId || this.getEffectiveClassId()),
       accounts: () => {
-        const isStudent = state.currentUser?.role === 'student';
-        const targetId = isStudent ? Number(state.currentUser.class_id || 1) : Number(state.selectedClassDetailId || state.selectedClassId || state.currentUser?.class_id || (state.classes[0] ? state.classes[0].id : 1));
+        const targetId = this.getEffectiveClassId();
         state.selectedClassDetailId = targetId;
         state.selectedClassId = targetId;
         state.classDetailTab = 'accounts';
@@ -3801,24 +4179,37 @@ window.App = {
     };
 
     const currentRenderer = viewRenderers[state.currentTab] || this.renderDashboardView;
-    mainContainer.innerHTML = currentRenderer.call(this);
+    const offlineBanner = (state.isOfflineMode && !state.offlineBannerDismissed) ? `
+      <div class="mb-4 max-w-container-max mx-auto w-full px-4 py-2.5 rounded-2xl bg-amber-50 border border-amber-300 text-amber-900 text-xs flex items-center justify-between gap-3 shadow-sm">
+        <div class="flex items-center gap-2">
+          <span class="material-symbols-outlined text-base text-amber-700 shrink-0">cloud_off</span>
+          <span><strong>Chế độ cục bộ (Offline):</strong> Không kết nối được máy chủ Supabase đám mây, dữ liệu đang lưu tạm trên trình duyệt này.</span>
+        </div>
+        <button onclick="App.state.offlineBannerDismissed = true; App.render();" class="p-1 rounded-lg hover:bg-amber-200/60 text-amber-800 shrink-0" title="Ẩn thông báo">
+          <span class="material-symbols-outlined text-base">close</span>
+        </button>
+      </div>
+    ` : '';
+    mainContainer.innerHTML = offlineBanner + currentRenderer.call(this);
 
-    // Update active nav indicators in Desktop/Drawer Sidebar
+    // Update active nav indicators in Desktop/Drawer Sidebar (fixing white-on-light-blue hover contrast)
     document.querySelectorAll('[data-nav-tab]').forEach(el => {
       const tab = el.getAttribute('data-nav-tab');
-      if (tab === state.currentTab) {
-        el.classList.add('bg-primary-container', 'text-on-primary-container', 'font-bold', 'shadow-sm');
-        el.classList.remove('text-on-surface-variant');
+      const isActive = tab === state.currentTab || (tab === 'classes' && state.currentTab === 'class_detail');
+      if (isActive) {
+        el.classList.add('bg-primary-container', 'text-on-primary-container', 'font-bold', 'shadow-sm', 'hover:bg-primary');
+        el.classList.remove('text-on-surface-variant', 'hover:bg-surface-container');
       } else {
-        el.classList.remove('bg-primary-container', 'text-on-primary-container', 'font-bold', 'shadow-sm');
-        el.classList.add('text-on-surface-variant');
+        el.classList.remove('bg-primary-container', 'text-on-primary-container', 'font-bold', 'shadow-sm', 'hover:bg-primary');
+        el.classList.add('text-on-surface-variant', 'hover:bg-surface-container');
       }
     });
 
     // Update active nav indicators in Mobile Bottom Navigation
     document.querySelectorAll('[data-mobile-tab]').forEach(el => {
       const tab = el.getAttribute('data-mobile-tab');
-      if (tab === state.currentTab) {
+      const isActive = tab === state.currentTab || (tab === 'classes' && state.currentTab === 'class_detail');
+      if (isActive) {
         el.classList.add('text-primary', 'font-bold', 'scale-105');
         el.classList.remove('text-on-surface-variant');
       } else {
@@ -3864,17 +4255,17 @@ window.App = {
     const roleLabel = (user.role === 'host' || user.role === 'teacher') ? '👑 Host' : user.role === 'assistant_teacher' ? '👩‍🏫 Trợ giảng' : '🎓 Học sinh';
     const realtimeStreak = this.getStudentRealtimeStreak(user);
     
-    // Header Badge
+    // Header Badge (mobile-safe truncation & shrink control)
     const headerBadge = document.getElementById('header-user-badge');
     if (headerBadge) {
       headerBadge.innerHTML = `
-        <div class="flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-500/10 border border-amber-500/20 text-amber-600 font-bold text-xs shadow-sm" title="Chuỗi ngày học tập liên tục">
+        <div class="flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-amber-500/10 border border-amber-500/20 text-amber-600 font-bold text-[11px] sm:text-xs shadow-sm shrink-0 whitespace-nowrap" title="Chuỗi ngày học tập liên tục">
           <span class="material-symbols-outlined text-xs text-amber-500">local_fire_department</span>
           <span>${realtimeStreak}d</span>
         </div>
-        <div class="w-2 h-2 rounded-full ${(user.role === 'host' || user.role === 'teacher') ? 'bg-amber-500' : 'bg-green-500'}"></div>
-        <span class="text-xs font-bold text-on-surface">${user.full_name}</span>
-        <span class="text-[10px] px-2 py-0.5 rounded-full bg-primary/10 text-primary font-mono font-bold">${roleLabel}</span>
+        <div class="w-2 h-2 rounded-full shrink-0 ${(user.role === 'host' || user.role === 'teacher') ? 'bg-amber-500' : 'bg-green-500'}"></div>
+        <span class="text-xs font-bold text-on-surface truncate max-w-[90px] sm:max-w-[150px]">${escapeHtml(user.full_name)}</span>
+        <span class="hidden md:inline-flex text-[10px] px-2 py-0.5 rounded-full bg-primary/10 text-primary font-mono font-bold shrink-0 whitespace-nowrap">${roleLabel}</span>
       `;
     }
 
@@ -3882,27 +4273,19 @@ window.App = {
     const sidebarProfile = document.getElementById('sidebar-user-profile');
     if (sidebarProfile) {
       sidebarProfile.innerHTML = `
-        <div class="p-3 bg-surface-container-low rounded-xl flex items-center justify-between">
-          <div class="flex items-center gap-2.5 cursor-pointer" onclick="App.openChangeMyPasswordModal()" title="Bấm để đổi mật khẩu của bạn">
-            <div class="w-8 h-8 rounded-full ${(user.role === 'host' || user.role === 'teacher') ? 'bg-amber-100 text-amber-900' : 'bg-primary text-on-primary'} flex items-center justify-center text-xs font-bold shadow-sm">
-              ${user.full_name.charAt(0)}
+        <div class="p-3 bg-surface-container-low rounded-xl flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2.5 cursor-pointer min-w-0" onclick="App.openChangeMyPasswordModal()" title="Bấm để đổi mật khẩu của bạn">
+            <div class="w-8 h-8 rounded-full shrink-0 ${(user.role === 'host' || user.role === 'teacher') ? 'bg-amber-100 text-amber-900' : 'bg-primary text-on-primary'} flex items-center justify-center text-xs font-bold shadow-sm">
+              ${escapeHtml(user.full_name.charAt(0))}
             </div>
-            <div>
-              <p class="text-xs font-bold text-on-surface truncate max-w-[110px] hover:text-primary transition-colors">${user.full_name}</p>
-              <p class="text-[10px] text-outline font-mono flex items-center gap-1">
-                <span>@${user.username}</span>
-                <span class="text-[9px] text-primary underline">Đổi pass</span>
-              </p>
+            <div class="min-w-0">
+              <p class="text-xs font-bold text-on-surface truncate hover:text-primary transition-colors">${escapeHtml(user.full_name)}</p>
+              <p class="text-[10px] text-outline font-mono truncate">@${escapeHtml(user.username)}</p>
             </div>
           </div>
-          <div class="flex items-center gap-1">
-            <button onclick="App.openChangeMyPasswordModal()" class="p-1.5 text-outline hover:text-primary rounded-lg hover:bg-surface-container transition-colors" title="Đổi mật khẩu">
-              <span class="material-symbols-outlined text-base">key</span>
-            </button>
-            <button onclick="App.handleLogout()" class="p-1.5 text-outline hover:text-error rounded-lg hover:bg-error-container/20 transition-colors" title="Đăng xuất">
-              <span class="material-symbols-outlined text-base">logout</span>
-            </button>
-          </div>
+          <button onclick="App.openChangeMyPasswordModal()" class="p-1.5 text-outline hover:text-primary rounded-lg hover:bg-surface-container transition-colors shrink-0" title="Đổi mật khẩu">
+            <span class="material-symbols-outlined text-base">key</span>
+          </button>
         </div>
       `;
     }
@@ -3927,26 +4310,28 @@ window.App = {
           <!-- Login Form -->
           <form onsubmit="App.handleLogin(event)" class="space-y-4">
             <div>
-              <label class="block text-xs font-bold text-on-surface mb-1 uppercase">Tên đăng nhập / Username (*)</label>
+              <label for="login-username" class="block text-xs font-bold text-on-surface mb-1 uppercase">Tên đăng nhập / Username (*)</label>
               <div class="relative">
                 <span class="material-symbols-outlined absolute left-3.5 top-1/2 -translate-y-1/2 text-outline text-lg">person</span>
                 <input 
                   type="text" 
                   id="login-username"
+                  autocomplete="username"
                   required
-                  placeholder="Nhập username (ví dụ: trogiang_linh hoặc an_nguyen)..."
+                  placeholder="Nhập tên đăng nhập..."
                   class="w-full pl-10 pr-4 py-3 bg-surface-container-low border border-outline-variant/40 rounded-xl text-sm font-semibold focus:outline-none focus:border-primary focus:bg-white transition-all"
                 />
               </div>
             </div>
 
             <div>
-              <label class="block text-xs font-bold text-on-surface mb-1 uppercase">Mật khẩu (*)</label>
+              <label for="login-password" class="block text-xs font-bold text-on-surface mb-1 uppercase">Mật khẩu (*)</label>
               <div class="relative">
                 <span class="material-symbols-outlined absolute left-3.5 top-1/2 -translate-y-1/2 text-outline text-lg">lock</span>
                 <input 
                   type="password" 
                   id="login-password"
+                  autocomplete="current-password"
                   required
                   placeholder="Nhập mật khẩu..."
                   class="w-full pl-10 pr-11 py-3 bg-surface-container-low border border-outline-variant/40 rounded-xl text-sm font-semibold focus:outline-none focus:border-primary focus:bg-white transition-all"
@@ -3994,19 +4379,24 @@ window.App = {
     
     // Managed classes for this user (Host sees all, Assistant Teacher sees their classes, Student sees their class)
     const visibleClasses = this.getManagedClasses(user);
-    const targetClassId = isStudent ? Number(user.class_id || 1) : Number(state.selectedClassId || user.class_id || (visibleClasses[0] ? visibleClasses[0].id : 1));
-    const activeClass = state.classes.find(c => c.id === targetClassId) || visibleClasses[0] || state.classes[0] || { name: "Lớp học", class_code: "QS9A" };
+    const targetClassId = this.getEffectiveClassId();
+    const activeClass = state.classes.find(c => Number(c.id) === targetClassId) || visibleClasses[0] || state.classes[0] || { name: "Lớp học", class_code: "QS9A" };
 
-    // Compute personal learning time & test stats for this user
+    // Compute personal learning time & test stats for this user (no double counting, no fake minimum)
     const userStudySessions = (state.studySessions || []).filter(s => this.isSessionOfStudent(s, user));
     const userTestSessions = (state.testSessions || []).filter(s => this.isSessionOfStudent(s, user));
 
     const flashcardSeconds = userStudySessions.filter(s => s.activity_type === 'flashcard').reduce((acc, s) => acc + (s.duration_seconds || 0), 0);
     const quizSeconds = userTestSessions.reduce((acc, s) => acc + (s.duration_seconds || 0), 0);
-    const totalStudyMinutes = Math.max(1, Math.round((flashcardSeconds + quizSeconds) / 60));
+    const totalStudySeconds = flashcardSeconds + quizSeconds;
+    const totalStudyDisplay = totalStudySeconds === 0
+      ? `0 <span class="text-xs font-normal text-outline">phút</span>`
+      : totalStudySeconds < 60
+        ? `${totalStudySeconds} <span class="text-xs font-normal text-outline">giây</span>`
+        : `${Math.round(totalStudySeconds / 60)} <span class="text-xs font-normal text-outline">phút</span>`;
 
     const totalTests = userTestSessions.length;
-    const avgScore = totalTests > 0 ? Math.round(userTestSessions.reduce((acc, s) => acc + (s.score_percentage || 0), 0) / totalTests) : 0;
+    const avgScore = totalTests > 0 ? Math.round(userTestSessions.reduce((acc, s) => acc + (s.score_percentage || 0), 0) / totalTests) : null;
     
     // Real-Time Streak Engine
     const userStreak = this.getStudentRealtimeStreak(user);
@@ -4014,20 +4404,21 @@ window.App = {
     const studiedToday = (user.streak_dates && user.streak_dates.includes(todayStr)) || 
       userStudySessions.some(s => s.created_at && new Date(s.created_at).toLocaleDateString('en-CA') === todayStr) ||
       userTestSessions.some(s => s.created_at && new Date(s.created_at).toLocaleDateString('en-CA') === todayStr);
+    const userPronoun = isStudent ? 'Em' : 'Bạn';
 
     return `
-      <div class="flex-1 flex flex-col gap-stack-lg max-w-container-max mx-auto w-full">
+      <div class="flex-1 min-w-0 max-w-full flex flex-col gap-stack-lg max-w-container-max mx-auto w-full">
         
         <!-- Welcome Hero -->
         <div class="bg-gradient-to-r from-surface-container-lowest via-surface-container-low to-surface-container-lowest p-6 md:p-8 rounded-3xl ambient-shadow border border-primary/20 flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
           <div>
-            <div class="flex items-center gap-2 text-primary font-bold text-xs mb-2">
+            <div class="flex items-center gap-2 text-primary font-bold text-xs mb-2 flex-wrap">
               <span class="material-symbols-outlined text-lg">verified</span>
-              <span>${CONFIG.BRAND.NAME}</span>
-              <span class="px-2.5 py-0.5 rounded-full bg-primary-container/20 text-primary font-mono text-[11px] font-bold">Lớp chính: ${activeClass.name}</span>
+              <span>${escapeHtml(CONFIG.BRAND.NAME)}</span>
+              <span class="px-2.5 py-0.5 rounded-full bg-primary-container/20 text-primary font-mono text-[11px] font-bold">Lớp chính: ${escapeHtml(activeClass.name)}</span>
             </div>
             <h1 class="font-display-lg text-2xl md:text-3xl font-bold text-on-surface">
-              Xin chào, <span class="text-primary">${user.full_name}!</span> 👋
+              Xin chào, <span class="text-primary">${escapeHtml(user.full_name)}!</span> 👋
             </h1>
             <p class="font-body-md text-sm text-on-surface-variant mt-2 max-w-xl">
               ${isStudent 
@@ -4040,7 +4431,7 @@ window.App = {
           <div class="flex items-center gap-3 flex-wrap">
             <button onclick="App.openClassDetail(${targetClassId})" class="bg-gradient-to-r from-primary to-primary-container text-on-primary px-6 py-3.5 rounded-2xl font-bold text-sm btn-press flex items-center gap-2 hover-lift shadow-md">
               <span class="material-symbols-outlined text-xl">school</span>
-              <span>👉 Vào Lớp: ${activeClass.name.split(' - ')[0]}</span>
+              <span>Vào Lớp: ${escapeHtml(activeClass.name.split(' - ')[0])}</span>
             </button>
             
             <button onclick="App.switchTab('tutor')" class="bg-secondary-container text-on-secondary-container px-4 py-3 rounded-2xl font-bold text-xs flex items-center gap-1.5 hover-lift shadow-sm">
@@ -4058,13 +4449,13 @@ window.App = {
                 <span class="material-symbols-outlined text-base">folder_open</span>
                 <span>DANH MỤC THƯ MỤC CÁC LỚP HỌC</span>
               </div>
-              <h3 class="font-headline-md text-xl font-bold text-on-surface">Thư Mục Các Lớp Quản Lý & Học Tập</h3>
-              <p class="text-xs text-on-surface-variant">Chọn trực tiếp các chuyên mục: Bài học, Từ vựng, Quản lý tài khoản hoặc Báo cáo trong từng thư mục lớp.</p>
+              <h3 class="font-headline-md text-xl font-bold text-on-surface">${isStudent ? 'Thư Mục Lớp Học Của Em' : 'Thư Mục Các Lớp Quản Lý & Học Tập'}</h3>
+              <p class="text-xs text-on-surface-variant">${isStudent ? 'Chọn trực tiếp các chuyên mục: Bài học, Từ vựng, Luyện thẻ hoặc Báo cáo trong lớp học.' : 'Chọn trực tiếp các chuyên mục: Bài học, Từ vựng, Quản lý tài khoản hoặc Báo cáo trong từng thư mục lớp.'}</p>
             </div>
 
             ${isTeacher ? `
               <button onclick="App.openCreateClassModal()" class="bg-primary text-on-primary px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift shadow-sm self-start sm:self-auto">
-                <span class="material-symbols-outlined text-sm">add</span> + Tạo Lớp Mới
+                <span class="material-symbols-outlined text-sm">add</span> Tạo Lớp Mới
               </button>
             ` : ''}
           </div>
@@ -4152,12 +4543,12 @@ window.App = {
                             <span class="font-bold text-[11px]">3. Lớp Con</span>
                           </button>
                         ` : `
-                          <button onclick="App.openClassDetail(${c.id}, 'reports')" class="p-2.5 rounded-xl bg-surface-container-low hover:bg-green-500/10 hover:text-green-700 text-on-surface border border-outline-variant/30 text-left transition-all flex flex-col gap-1 group">
+                          <button onclick="App.selectClass(${c.id}); App.startLessonFlashcard(null);" class="p-2.5 rounded-xl bg-surface-container-low hover:bg-amber-500/10 hover:text-amber-700 text-on-surface border border-outline-variant/30 text-left transition-all flex flex-col gap-1 group">
                             <div class="flex items-center justify-between">
-                              <span class="material-symbols-outlined text-green-600 text-base group-hover:scale-110 transition-transform">analytics</span>
-                              <span class="font-bold text-[11px] text-outline">Xem</span>
+                              <span class="material-symbols-outlined text-amber-600 text-base group-hover:scale-110 transition-transform">style</span>
+                              <span class="font-bold text-[11px] text-outline">Học</span>
                             </div>
-                            <span class="font-bold text-[11px]">3. Tiến Độ</span>
+                            <span class="font-bold text-[11px]">3. Luyện Thẻ</span>
                           </button>
                         `}
 
@@ -4213,7 +4604,7 @@ window.App = {
                 <span class="bg-blue-100 text-blue-900 font-label-sm px-2.5 py-0.5 rounded-full text-xs font-bold">Ghi nhận tự động</span>
               </div>
               <h4 class="font-label-md text-xs text-on-surface-variant uppercase tracking-wider">Tổng Thời Gian Đã Học</h4>
-              <p class="font-display-lg text-3xl font-bold text-on-surface mt-1">${totalStudyMinutes} <span class="text-xs font-normal text-outline">phút</span></p>
+              <p class="font-display-lg text-3xl font-bold text-on-surface mt-1">${totalStudyDisplay}</p>
             </div>
 
             <!-- Streak Card -->
@@ -4229,7 +4620,7 @@ window.App = {
               <h4 class="font-label-md text-xs text-on-surface-variant uppercase tracking-wider">Chuỗi Học Tập (Streak)</h4>
               <p class="font-display-lg text-3xl font-bold text-on-surface mt-1">${userStreak} <span class="text-xs font-normal text-outline">ngày liên tiếp</span></p>
               <p class="text-[11px] text-outline mt-1 font-semibold">
-                ${studiedToday ? '✨ Tuyệt vời! Em đã giữ vững chuỗi hôm nay.' : 'Luyện Flashcard hoặc làm 1 bài thi để tăng chuỗi!'}
+                ${studiedToday ? `✨ Tuyệt vời! ${userPronoun} đã giữ vững chuỗi hôm nay.` : 'Luyện Flashcard hoặc làm 1 bài thi để tăng chuỗi!'}
               </p>
             </div>
 
@@ -4254,7 +4645,7 @@ window.App = {
                 <span class="bg-purple-100 text-purple-800 font-label-sm px-2.5 py-0.5 rounded-full text-xs font-bold">Mục tiêu 9.0+</span>
               </div>
               <h4 class="font-label-md text-xs text-on-surface-variant uppercase tracking-wider">Điểm Trung Bình</h4>
-              <p class="font-display-lg text-3xl font-bold text-on-surface mt-1">${avgScore > 0 ? avgScore + '%' : '92%'} <span class="text-xs font-normal text-outline">${avgScore >= 80 ? '🌟 Giỏi' : 'Đạt'}</span></p>
+              <p class="font-display-lg text-3xl font-bold text-on-surface mt-1">${avgScore !== null ? `${avgScore}%` : '--'} <span class="text-xs font-normal text-outline">${avgScore === null ? 'Chưa thi' : avgScore >= 80 ? '🌟 Giỏi' : avgScore >= 65 ? 'Khá' : 'Cần cố gắng'}</span></p>
             </div>
           </div>
         </div>
@@ -4296,7 +4687,7 @@ window.App = {
       : state.usersList.filter(u => u.role === 'student' && Number(u.class_id) === assistantClassId);
 
     return `
-      <div class="flex-1 flex flex-col gap-stack-lg max-w-container-max mx-auto w-full">
+      <div class="flex-1 min-w-0 max-w-full flex flex-col gap-stack-lg max-w-container-max mx-auto w-full">
         <!-- Header -->
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
@@ -4423,10 +4814,11 @@ window.App = {
 
   // 2. Batch Vocabulary Input Table View (Quantity Selector & Excel-Style Keyboard Navigation)
   renderTableInputView() {
-    const isStudent = state.currentUser?.role === 'student';
-    const isAssistant = state.currentUser?.role === 'assistant_teacher';
-    const targetClassId = (isStudent || isAssistant) ? Number(state.currentUser.class_id || 1) : Number(state.selectedClassId);
-    const activeClass = state.classes.find(c => c.id === targetClassId) || state.classes[0] || { name: "Lớp học" };
+    if (state.currentUser?.role === 'student') {
+      return this.renderDashboardView();
+    }
+    const targetClassId = this.getEffectiveClassId();
+    const activeClass = state.classes.find(c => Number(c.id) === targetClassId) || state.classes[0] || { name: "Lớp học" };
     const isHUST = this.isHUSTClass(targetClassId);
     const classLessons = state.lessons.filter(l => Number(l.class_id) === targetClassId);
 
@@ -4440,14 +4832,14 @@ window.App = {
     }
 
     return `
-      <div class="flex-1 flex flex-col gap-stack-lg max-w-container-max mx-auto w-full">
+      <div class="flex-1 min-w-0 max-w-full flex flex-col gap-stack-lg max-w-container-max mx-auto w-full">
         <!-- Navigation Back Header -->
-        <div class="flex items-center justify-between">
+        <div class="flex items-center justify-between gap-2 flex-wrap">
           <button onclick="App.safeGoBack('classes')" class="flex items-center gap-2 px-4 py-2 rounded-xl bg-surface-container hover:bg-surface-container-high text-on-surface font-bold text-xs transition-all hover-lift">
             <span class="material-symbols-outlined text-base">arrow_back</span>
-            <span>← Quay lại Lớp học</span>
+            <span>Quay lại Lớp học</span>
           </button>
-          <span class="text-xs font-bold text-primary uppercase">Thêm từ vựng nhiều dòng • ${activeClass.name} ${isHUST ? '(Cấu trúc 4 cột HUST)' : ''}</span>
+          <span class="text-xs font-bold text-primary uppercase">Thêm từ vựng nhiều dòng • ${escapeHtml(activeClass.name)} ${isHUST ? '(Cấu trúc 4 cột HUST)' : ''}</span>
         </div>
 
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -4465,20 +4857,15 @@ window.App = {
         <div class="bg-surface-container-lowest p-5 rounded-2xl ambient-shadow border border-outline-variant/30 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
           <div class="flex items-center gap-4 w-full lg:w-auto flex-wrap sm:flex-nowrap">
             <div>
-              <label class="block text-xs font-bold text-outline uppercase mb-1">Lớp học đích (*)</label>
-              ${isStudent ? `
-                <input type="text" readonly value="${activeClass.name}" class="py-2.5 px-3.5 bg-surface-container border border-outline-variant/30 rounded-xl text-sm font-bold text-primary cursor-not-allowed" />
-                <input type="hidden" id="table-input-class" value="${targetClassId}" />
-              ` : `
-                <select id="table-input-class" onchange="App.selectClass(this.value)" class="py-2.5 px-3.5 bg-surface-container-low border border-outline-variant/40 rounded-xl text-sm font-bold text-primary focus:outline-none">
-                  ${this.getManagedClasses(state.currentUser).map(c => `<option value="${c.id}" ${c.id === targetClassId ? 'selected' : ''}>${c.name}</option>`).join('')}
-                </select>
-              `}
+              <label for="table-input-class" class="block text-xs font-bold text-outline uppercase mb-1">Lớp học đích (*)</label>
+              <select id="table-input-class" onchange="App.selectClass(this.value)" class="py-2.5 pl-3.5 pr-9 bg-surface-container-low border border-outline-variant/40 rounded-xl text-sm font-bold text-primary focus:outline-none">
+                ${this.getManagedClasses(state.currentUser).map(c => `<option value="${c.id}" ${Number(c.id) === targetClassId ? 'selected' : ''}>${escapeHtml(c.name)}</option>`).join('')}
+              </select>
             </div>
             <div>
-              <label class="block text-xs font-bold text-outline uppercase mb-1">Bài học đích (*)</label>
-              <select id="table-input-lesson" onchange="App.selectTableInputLesson(this.value)" class="py-2.5 px-3.5 bg-surface-container-low border border-outline-variant/40 rounded-xl text-sm font-semibold focus:outline-none">
-                ${classLessons.length > 0 ? classLessons.map(l => `<option value="${l.id}" ${Number(l.id) === Number(state.selectedLessonId) ? 'selected' : ''}>${l.title}</option>`).join('') : '<option value="">(Chưa có Unit - Hệ thống sẽ tự tạo)</option>'}
+              <label for="table-input-lesson" class="block text-xs font-bold text-outline uppercase mb-1">Bài học đích (*)</label>
+              <select id="table-input-lesson" onchange="App.selectTableInputLesson(this.value)" class="py-2.5 pl-3.5 pr-9 bg-surface-container-low border border-outline-variant/40 rounded-xl text-sm font-semibold focus:outline-none">
+                ${classLessons.length > 0 ? classLessons.map(l => `<option value="${l.id}" ${Number(l.id) === Number(state.selectedLessonId) ? 'selected' : ''}>${escapeHtml(l.title)}</option>`).join('') : '<option value="">(Chưa có Unit - Hệ thống sẽ tự tạo)</option>'}
               </select>
             </div>
           </div>
@@ -4727,7 +5114,7 @@ window.App = {
     const rootClasses = visibleClasses.filter(c => !c.parent_id && c.category !== 'HUST_CHILD');
 
     return `
-      <div class="flex-1 flex flex-col gap-stack-lg max-w-container-max mx-auto w-full">
+      <div class="flex-1 min-w-0 max-w-full flex flex-col gap-stack-lg max-w-container-max mx-auto w-full">
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <h2 class="font-display-lg text-headline-lg md:text-display-lg text-on-surface">
@@ -4815,7 +5202,7 @@ window.App = {
     const isHost = (state.currentUser?.role === 'host' || state.currentUser?.role === 'teacher');
     const isTeacher = !isStudent;
 
-    const targetClassId = Number(classId) || (isStudent ? Number(state.currentUser.class_id || 1) : Number(state.selectedClassId || 1));
+    const targetClassId = Number(classId) || this.getEffectiveClassId();
     const activeClass = state.classes.find(c => Number(c.id) === targetClassId) || state.classes[0] || { name: `Lớp #${targetClassId}`, class_code: "QS9A" };
 
     // Lớp cha HUST Hub: CHỈ xác nhận khi mã lớp là HUST20261 hoặc tên chứa HUST20261 (TUYỆT ĐỐI không để lớp thường như TA9_HƯƠNG+DUY bị dính)
@@ -4872,7 +5259,7 @@ window.App = {
     }
 
     return `
-      <div class="flex-1 flex flex-col gap-stack-lg max-w-container-max mx-auto w-full">
+      <div class="flex-1 min-w-0 max-w-full flex flex-col gap-stack-lg max-w-container-max mx-auto w-full">
         
         <!-- Class Hub Header -->
         <div class="bg-surface-container-lowest p-6 rounded-3xl ambient-shadow border border-primary/20 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
@@ -4907,21 +5294,23 @@ window.App = {
           <div class="flex items-center gap-2 flex-wrap">
             ${(isHUSTHub && isTeacher) ? `
               <button onclick="App.openCreateChildClassModal(${targetClassId})" class="bg-primary text-on-primary font-bold text-xs px-4 py-2.5 rounded-xl btn-press flex items-center gap-1.5 shadow-sm hover-lift">
-                <span class="material-symbols-outlined text-sm">add_circle</span> + Thêm Lớp Nhỏ
+                <span class="material-symbols-outlined text-sm">add_circle</span> Thêm Lớp Nhỏ
               </button>
             ` : isHUSTChild ? `
               <button onclick="App.openClassDetail(11)" class="bg-surface-container text-on-surface hover:bg-surface-container-high border border-outline-variant/40 px-3.5 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift">
                 <span class="material-symbols-outlined text-sm">arrow_back</span> Về Lớp Cha (HUST)
               </button>
             ` : ''}
-            <button onclick="App.openCreateLessonModal(${targetClassId})" class="bg-primary text-on-primary font-bold text-xs px-4 py-2.5 rounded-xl btn-press flex items-center gap-1.5 shadow-sm hover-lift">
-              <span class="material-symbols-outlined text-sm">add</span> + Thêm Bài Học
-            </button>
+            ${isTeacher ? `
+              <button onclick="App.openCreateLessonModal(${targetClassId})" class="bg-primary text-on-primary font-bold text-xs px-4 py-2.5 rounded-xl btn-press flex items-center gap-1.5 shadow-sm hover-lift">
+                <span class="material-symbols-outlined text-sm">add</span> Thêm Bài Học
+              </button>
+              <button onclick="App.openImportVocabAIModal(${targetClassId})" class="bg-primary-container text-on-primary-container px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift shadow-sm">
+                <span class="material-symbols-outlined text-sm">smart_toy</span> Nhập File AI (PDF/Excel)
+              </button>
+            ` : ''}
             <button onclick="App.openMultiLessonQuizModal(${targetClassId})" class="bg-gradient-to-r from-secondary to-secondary-container text-on-secondary px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift shadow-sm">
-              <span class="material-symbols-outlined text-sm">checklist</span> 🎯 Thi Nhiều Bài Học
-            </button>
-            <button onclick="App.openImportVocabAIModal(${targetClassId})" class="bg-primary-container text-on-primary-container px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift shadow-sm">
-              <span class="material-symbols-outlined text-sm">smart_toy</span> Nhập File AI (PDF/Excel)
+              <span class="material-symbols-outlined text-sm">checklist</span> Thi Nhiều Bài Học
             </button>
             <button onclick="App.startLessonFlashcard(null)" class="bg-secondary-container text-on-secondary-container px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift shadow-sm">
               <span class="material-symbols-outlined text-sm">style</span> Luyện Flashcard
@@ -4974,17 +5363,19 @@ window.App = {
               </div>
               <div class="flex items-center gap-2 flex-wrap">
                 <button onclick="App.openMultiLessonQuizModal(${targetClassId})" class="bg-gradient-to-r from-secondary to-secondary-container text-on-secondary px-3.5 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift shadow-sm">
-                  <span class="material-symbols-outlined text-sm">checklist</span> 🎯 Thi Nhiều Unit
+                  <span class="material-symbols-outlined text-sm">checklist</span> Thi Nhiều Unit
                 </button>
-                <button onclick="App.openCreateLessonModal(${targetClassId})" class="bg-primary text-on-primary px-4 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift shadow-sm">
-                  <span class="material-symbols-outlined text-sm">add</span> + Thêm Bài Học Mới
-                </button>
-                <button onclick="App.openCreateVocabularyModal(null, ${targetClassId})" class="bg-secondary-container text-on-secondary-container px-3.5 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift">
-                  <span class="material-symbols-outlined text-sm">add_circle</span> + Thêm 1 Từ
-                </button>
-                <button onclick="App.openBatchTableModal(null, ${targetClassId})" class="bg-surface-container text-primary px-3.5 py-2 rounded-xl font-bold text-xs border border-primary/30 flex items-center gap-1.5 hover:bg-surface-container-high">
-                  <span class="material-symbols-outlined text-sm">table_rows</span> + Bảng Nhập Từ Hàng Loạt
-                </button>
+                ${isTeacher ? `
+                  <button onclick="App.openCreateLessonModal(${targetClassId})" class="bg-primary text-on-primary px-4 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift shadow-sm">
+                    <span class="material-symbols-outlined text-sm">add</span> Thêm Bài Học Mới
+                  </button>
+                  <button onclick="App.openCreateVocabularyModal(null, ${targetClassId})" class="bg-secondary-container text-on-secondary-container px-3.5 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift">
+                    <span class="material-symbols-outlined text-sm">add_circle</span> Thêm 1 Từ
+                  </button>
+                  <button onclick="App.openBatchTableModal(null, ${targetClassId})" class="bg-surface-container text-primary px-3.5 py-2 rounded-xl font-bold text-xs border border-primary/30 flex items-center gap-1.5 hover:bg-surface-container-high">
+                    <span class="material-symbols-outlined text-sm">table_rows</span> Bảng Nhập Từ Hàng Loạt
+                  </button>
+                ` : ''}
               </div>
             </div>
 
@@ -4999,7 +5390,7 @@ window.App = {
                         <span class="text-xs text-outline">${count} từ vựng</span>
                       </div>
                       <h4 onclick="App.openLessonVocabModal(${l.id})" class="font-headline-md text-base font-bold text-on-surface mb-3 cursor-pointer hover:text-primary transition-colors flex items-center justify-between group" title="Xem toàn bộ từ vựng bài học này">
-                        <span>${l.title}</span>
+                        <span>${escapeHtml(l.title)}</span>
                         <span class="material-symbols-outlined text-sm opacity-0 group-hover:opacity-100 text-primary transition-opacity">visibility</span>
                       </h4>
                     </div>
@@ -5009,12 +5400,14 @@ window.App = {
                         <span>Xem toàn bộ từ vựng (${count})</span>
                       </button>
                       <div class="flex items-center gap-1.5 pt-2 border-t border-outline-variant/30 flex-wrap">
-                        <button onclick="App.openCreateVocabularyModal(${l.id}, ${targetClassId})" class="p-2 bg-surface-container text-primary rounded-lg font-bold text-xs hover:bg-primary hover:text-on-primary transition-colors" title="Thêm 1 từ vào Unit này">
-                          <span class="material-symbols-outlined text-sm">add</span>
-                        </button>
-                        <button onclick="App.openBatchTableModal(${l.id}, ${targetClassId})" class="p-2 bg-surface-container text-primary rounded-lg font-bold text-xs hover:bg-primary hover:text-on-primary transition-colors" title="Nhập bảng nhiều từ vào Unit này">
-                          <span class="material-symbols-outlined text-sm">table_rows</span>
-                        </button>
+                        ${isTeacher ? `
+                          <button onclick="App.openCreateVocabularyModal(${l.id}, ${targetClassId})" class="p-2 bg-surface-container text-primary rounded-lg font-bold text-xs hover:bg-primary hover:text-on-primary transition-colors" title="Thêm 1 từ vào Unit này">
+                            <span class="material-symbols-outlined text-sm">add</span>
+                          </button>
+                          <button onclick="App.openBatchTableModal(${l.id}, ${targetClassId})" class="p-2 bg-surface-container text-primary rounded-lg font-bold text-xs hover:bg-primary hover:text-on-primary transition-colors" title="Nhập bảng nhiều từ vào Unit này">
+                            <span class="material-symbols-outlined text-sm">table_rows</span>
+                          </button>
+                        ` : ''}
                         <button onclick="App.startLessonFlashcard(${l.id})" class="flex-1 bg-surface-container-lowest text-primary py-2 rounded-lg font-bold text-xs border border-primary/20 hover:bg-primary hover:text-on-primary transition-colors text-center flex items-center justify-center gap-1">
                           <span class="material-symbols-outlined text-sm">style</span> Luyện thẻ
                         </button>
@@ -5033,9 +5426,11 @@ window.App = {
               }).join('') : `
                 <div class="col-span-full p-8 text-center bg-surface-container-lowest rounded-2xl border border-outline-variant/30">
                   <p class="text-outline font-semibold">Chưa có bài học nào trong lớp này.</p>
-                  <button onclick="App.openCreateLessonModal(${targetClassId})" class="mt-3 bg-primary text-on-primary px-4 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 btn-press hover-lift shadow-sm">
-                    <span class="material-symbols-outlined text-sm">add</span> + Thêm Bài Học Đầu Tiên
-                  </button>
+                  ${isTeacher ? `
+                    <button onclick="App.openCreateLessonModal(${targetClassId})" class="mt-3 bg-primary text-on-primary px-4 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 btn-press hover-lift shadow-sm">
+                      <span class="material-symbols-outlined text-sm">add</span> Thêm Bài Học Đầu Tiên
+                    </button>
+                  ` : ''}
                 </div>
               `}
             </div>
@@ -5051,19 +5446,21 @@ window.App = {
                 <p class="text-xs text-on-surface-variant">Tra cứu và quản lý toàn bộ từ vựng của lớp.</p>
               </div>
               <div class="flex items-center gap-2 flex-wrap">
-                <button onclick="App.openCreateLessonModal(${targetClassId})" class="bg-surface-container hover:bg-surface-container-high text-on-surface px-3.5 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-colors border border-outline-variant/30">
-                  <span class="material-symbols-outlined text-sm">add</span> + Thêm Bài Học
-                </button>
-                <button onclick="App.openImportVocabAIModal(${targetClassId})" class="bg-primary text-on-primary px-4 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift">
-                  <span class="material-symbols-outlined text-sm">smart_toy</span> Nhập Từ Bằng AI (PDF/Excel)
-                </button>
-                <button onclick="App.openCreateVocabularyModal(null, ${targetClassId})" class="bg-secondary-container text-on-secondary-container px-3.5 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift">
-                  <span class="material-symbols-outlined text-sm">add_circle</span> + Thêm 1 Từ
-                </button>
-                <button onclick="App.openBatchTableModal(null, ${targetClassId})" class="bg-primary-container text-on-primary-container px-4 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift">
-                  <span class="material-symbols-outlined text-sm">table_rows</span> + Thêm Dạng Bảng
-                </button>
-                <button onclick="App.ExcelService.exportVocabulary(classVocab)" class="bg-surface-container text-on-surface px-3.5 py-2 rounded-xl font-bold text-xs border border-outline-variant/40 flex items-center gap-1 hover:bg-surface-container-high">
+                ${isTeacher ? `
+                  <button onclick="App.openCreateLessonModal(${targetClassId})" class="bg-surface-container hover:bg-surface-container-high text-on-surface px-3.5 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-colors border border-outline-variant/30">
+                    <span class="material-symbols-outlined text-sm">add</span> Thêm Bài Học
+                  </button>
+                  <button onclick="App.openImportVocabAIModal(${targetClassId})" class="bg-primary text-on-primary px-4 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift">
+                    <span class="material-symbols-outlined text-sm">smart_toy</span> Nhập Từ Bằng AI (PDF/Excel)
+                  </button>
+                  <button onclick="App.openCreateVocabularyModal(null, ${targetClassId})" class="bg-secondary-container text-on-secondary-container px-3.5 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift">
+                    <span class="material-symbols-outlined text-sm">add_circle</span> Thêm 1 Từ
+                  </button>
+                  <button onclick="App.openBatchTableModal(null, ${targetClassId})" class="bg-primary-container text-on-primary-container px-4 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift">
+                    <span class="material-symbols-outlined text-sm">table_rows</span> Thêm Dạng Bảng
+                  </button>
+                ` : ''}
+                <button onclick="App.exportClassVocabulary(${targetClassId})" class="bg-surface-container text-on-surface px-3.5 py-2 rounded-xl font-bold text-xs border border-outline-variant/40 flex items-center gap-1 hover:bg-surface-container-high">
                   <span class="material-symbols-outlined text-sm">download</span> Xuất Excel
                 </button>
               </div>
@@ -5075,19 +5472,20 @@ window.App = {
                 <span class="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-outline">search</span>
                 <input 
                   type="text" 
+                  id="class-vocab-search"
                   placeholder="Tìm kiếm từ vựng, phiên âm hoặc nghĩa..." 
-                  value="${state.searchQuery}"
-                  oninput="App.state.searchQuery = this.value; App.render();"
+                  value="${escapeHtml(state.searchQuery)}"
+                  oninput="App.handleSearchInput('searchQuery', this.value, this)"
                   class="w-full pl-10 pr-4 py-2 bg-surface-container-low border border-outline-variant/40 rounded-xl text-xs focus:outline-none focus:border-primary"
                 />
               </div>
 
               <select 
                 onchange="App.state.selectedLessonId = this.value ? Number(this.value) : null; App.render();"
-                class="w-full md:w-56 py-2 px-3 bg-surface-container-low border border-outline-variant/40 rounded-xl text-xs font-semibold focus:outline-none"
+                class="w-full md:w-56 py-2 pl-3 pr-8 bg-surface-container-low border border-outline-variant/40 rounded-xl text-xs font-semibold focus:outline-none"
               >
                 <option value="">📚 Toàn bộ bài học (${classVocab.length} từ)</option>
-                ${classLessons.map(l => `<option value="${l.id}" ${state.selectedLessonId === l.id ? 'selected' : ''}>📖 ${l.title} (${classVocab.filter(v => v.lesson_id === l.id).length} từ)</option>`).join('')}
+                ${classLessons.map(l => `<option value="${l.id}" ${state.selectedLessonId === l.id ? 'selected' : ''}>📖 ${escapeHtml(l.title)} (${classVocab.filter(v => v.lesson_id === l.id).length} từ)</option>`).join('')}
               </select>
             </div>
 
@@ -5096,9 +5494,11 @@ window.App = {
               ${(() => {
                 const filtered = classVocab.filter(v => {
                   const matchLesson = !state.selectedLessonId || v.lesson_id === Number(state.selectedLessonId);
-                  const matchSearch = !state.searchQuery || 
-                    v.word.toLowerCase().includes(state.searchQuery.toLowerCase()) || 
-                    v.meaning.toLowerCase().includes(state.searchQuery.toLowerCase());
+                  const q = (state.searchQuery || '').toLowerCase().trim();
+                  const matchSearch = !q || 
+                    (v.word || '').toLowerCase().includes(q) || 
+                    (v.meaning || '').toLowerCase().includes(q) ||
+                    (v.ipa || '').toLowerCase().includes(q);
                   return matchLesson && matchSearch;
                 });
 
@@ -5113,7 +5513,7 @@ window.App = {
                 return filtered.map(item => {
                   const lessonObj = classLessons.find(l => l.id === item.lesson_id);
                   const lessonLabel = lessonObj ? lessonObj.title : `Unit #${item.lesson_id}`;
-                  const safeWord = item.word.replace(/'/g, "\\'");
+                  const safeWordJs = escapeJsString(item.word);
 
                   return `
                     <div class="bg-surface-container-lowest p-6 rounded-2xl ambient-shadow border border-outline-variant/30 flex flex-col justify-between hover-lift">
@@ -5121,30 +5521,35 @@ window.App = {
                         <div class="flex items-start justify-between gap-2 mb-2">
                           <div>
                             <h4 class="font-headline-md text-lg font-bold text-primary flex items-center gap-2">
-                              ${item.word}
-                              <button onclick="App.speakWord('${safeWord}')" class="w-7 h-7 rounded-full bg-primary/10 text-primary hover:bg-primary hover:text-on-primary flex items-center justify-center transition-colors" title="Nghe phát âm">
+                              <span>${escapeHtml(item.word)}</span>
+                              <button onclick="App.speakWord('${safeWordJs}')" class="w-7 h-7 rounded-full bg-primary/10 text-primary hover:bg-primary hover:text-on-primary flex items-center justify-center transition-colors shrink-0" title="Nghe phát âm">
                                 <span class="material-symbols-outlined text-sm">volume_up</span>
                               </button>
                             </h4>
-                            <span class="font-mono text-xs text-outline">${item.ipa || ''}</span>
+                            <span class="font-mono text-xs text-outline">${escapeHtml(item.ipa || '')}</span>
                           </div>
-                          <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold ${item.is_grammar ? 'bg-amber-100 text-amber-800' : 'bg-primary-container/20 text-primary'}">
+                          <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold shrink-0 ${item.is_grammar ? 'bg-amber-100 text-amber-800' : 'bg-primary-container/20 text-primary'}">
                             ${item.is_grammar ? 'Ngữ pháp' : 'Từ vựng'}
                           </span>
                         </div>
-                        <p class="font-body-md text-sm font-semibold text-on-surface mb-3">${item.meaning}</p>
+                        <p class="font-body-md text-sm font-semibold text-on-surface mb-2">${escapeHtml(item.meaning)}</p>
+                        ${item.example ? `<p class="text-xs italic text-on-surface-variant mb-3">"${escapeHtml(item.example)}"</p>` : ''}
                       </div>
 
                       <div class="flex items-center justify-between pt-3 border-t border-outline-variant/30 text-xs">
-                        <span class="text-outline text-[11px]">${lessonLabel}</span>
-                        <div class="flex items-center gap-1">
-                          <button onclick="App.openEditVocabularyModal(${item.id})" class="p-1.5 text-outline hover:text-primary rounded-lg hover:bg-surface-container" title="Sửa từ">
-                            <span class="material-symbols-outlined text-base">edit</span>
-                          </button>
-                          <button onclick="App.deleteVocabulary(${item.id})" class="p-1.5 text-outline hover:text-error rounded-lg hover:bg-error-container/20" title="Xóa từ">
-                            <span class="material-symbols-outlined text-base">delete</span>
-                          </button>
-                        </div>
+                        <span class="text-outline text-[11px] truncate max-w-[180px]" title="${escapeHtml(lessonLabel)}">${escapeHtml(lessonLabel)}</span>
+                        ${isTeacher ? `
+                          <div class="flex items-center gap-1 shrink-0">
+                            <button onclick="App.openEditVocabularyModal(${item.id})" class="p-1.5 text-outline hover:text-primary rounded-lg hover:bg-surface-container" title="Sửa từ">
+                              <span class="material-symbols-outlined text-base">edit</span>
+                            </button>
+                            <button onclick="App.deleteVocabulary(${item.id}, '${safeWordJs}')" class="p-1.5 text-outline hover:text-error rounded-lg hover:bg-error-container/20" title="Xóa từ">
+                              <span class="material-symbols-outlined text-base">delete</span>
+                            </button>
+                          </div>
+                        ` : `
+                          ${state.knownWords.has(item.id) ? '<span class="text-[11px] font-bold text-green-700 bg-green-100 px-2 py-0.5 rounded-full">✓ Đã thuộc</span>' : ''}
+                        `}
                       </div>
                     </div>
                   `;
@@ -5156,7 +5561,7 @@ window.App = {
 
         <!-- TAB 3: CLASS MEMBERS & ROLE ASSIGNMENT -->
         ${currentTab === 'accounts' ? `
-          <div class="flex flex-col gap-4">
+          <div class="flex flex-col gap-4 min-w-0 w-full max-w-full">
             <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <h3 class="font-headline-md text-base font-bold text-on-surface">${isTeacher ? 'Quản Lý & Phân Quyền Thành Viên' : 'Danh Sách Thành Viên Cùng Lớp'}</h3>
@@ -5184,8 +5589,8 @@ window.App = {
                   type="text" 
                   id="class-student-search" 
                   placeholder="Tìm kiếm theo tên hoặc username..." 
-                  oninput="App.state.studentSearchQuery = this.value; App.render();"
-                  value="${state.studentSearchQuery || ''}"
+                  oninput="App.handleSearchInput('studentSearchQuery', this.value, this)"
+                  value="${escapeHtml(state.studentSearchQuery || '')}"
                   class="bg-transparent text-xs text-on-surface focus:outline-none w-full font-medium"
                 />
                 ${state.studentSearchQuery ? `
@@ -5210,8 +5615,8 @@ window.App = {
             </div>
 
             <!-- Class Members Table -->
-            <div class="bg-surface-container-lowest rounded-2xl ambient-shadow border border-outline-variant/30 overflow-hidden">
-              <div class="overflow-x-auto">
+            <div class="w-full max-w-full min-w-0 bg-surface-container-lowest rounded-2xl ambient-shadow border border-outline-variant/30 overflow-hidden">
+              <div class="w-full overflow-x-auto">
                 <table class="w-full text-left text-xs border-collapse">
                   <thead class="bg-surface-container-low text-outline uppercase font-bold border-b border-outline-variant/30">
                     <tr>
@@ -5324,21 +5729,23 @@ window.App = {
                               `}
                             </td>
                             <td class="p-3.5 text-center">
-                              <div class="flex items-center justify-center gap-1.5">
-                                <button onclick="App.openAssignClassesModal('${u.id}')" class="px-2.5 py-1 rounded-lg bg-secondary-container hover:bg-secondary-container/80 text-on-secondary-container font-bold text-[11px] transition-colors" title="Phân quyền vào nhiều lớp">
+                              <div class="flex items-center justify-center gap-1.5 whitespace-nowrap">
+                                <button onclick="App.openAssignClassesModal('${escapeJsString(u.id)}')" class="px-2.5 py-1 rounded-lg bg-secondary-container hover:bg-secondary-container/80 text-on-secondary-container font-bold text-[11px] transition-colors whitespace-nowrap" title="Phân quyền vào nhiều lớp">
                                   Phân Lớp
                                 </button>
-                                <button onclick="App.handleChangePassword('${u.id}', '${u.full_name}')" class="px-2.5 py-1 rounded-lg bg-surface-container hover:bg-surface-container-high text-primary font-bold text-[11px] transition-colors" title="Đổi mật khẩu">
+                                <button onclick="App.handleChangePassword('${escapeJsString(u.id)}', '${escapeJsString(u.full_name)}')" class="px-2.5 py-1 rounded-lg bg-surface-container hover:bg-surface-container-high text-primary font-bold text-[11px] transition-colors whitespace-nowrap" title="Đổi mật khẩu">
                                   Đổi Pass
                                 </button>
                                 ${isUserStudent ? `
-                                  <button onclick="App.selectReportStudent('${u.id}'); App.setClassDetailTab('reports');" class="px-2.5 py-1 rounded-lg bg-primary-container/30 hover:bg-primary-container text-primary font-bold text-[11px] transition-colors" title="Xem báo cáo chi tiết">
+                                  <button onclick="App.selectReportStudent('${escapeJsString(u.id)}'); App.setClassDetailTab('reports');" class="px-2.5 py-1 rounded-lg bg-primary-container/30 hover:bg-primary-container text-primary font-bold text-[11px] transition-colors whitespace-nowrap" title="Xem báo cáo chi tiết">
                                     Báo Cáo
                                   </button>
                                 ` : ''}
-                                <button onclick="App.handleDeleteUser('${u.id}', '${u.full_name}')" class="p-1.5 text-outline hover:text-error rounded-lg hover:bg-error-container/20 transition-colors" title="Xóa tài khoản">
-                                  <span class="material-symbols-outlined text-base">delete</span>
-                                </button>
+                                ${String(u.id) !== String(state.currentUser?.id) ? `
+                                  <button onclick="App.handleDeleteUser('${escapeJsString(u.id)}', '${escapeJsString(u.full_name)}')" class="p-1.5 text-outline hover:text-error rounded-lg hover:bg-error-container/20 transition-colors" title="Xóa tài khoản">
+                                    <span class="material-symbols-outlined text-base">delete</span>
+                                  </button>
+                                ` : ''}
                               </div>
                             </td>
                           </tr>
@@ -5353,20 +5760,42 @@ window.App = {
         ` : ''}
 
         <!-- TAB 4: STUDENT ACTIVITY & STUDY TIME REPORT -->
-        ${currentTab === 'reports' ? `
+        ${currentTab === 'reports' ? (() => {
+          const reportStudents = isStudent
+            ? classStudents.filter(st => String(st.id) === String(state.currentUser?.id))
+            : classStudents;
+          const scopedStudySessions = isStudent
+            ? classStudySessions.filter(s => this.isSessionOfStudent(s, state.currentUser))
+            : classStudySessions.filter(s => reportStudents.some(st => this.isSessionOfStudent(s, st)));
+          const scopedTestSessions = isStudent
+            ? classTestSessions.filter(s => this.isSessionOfStudent(s, state.currentUser))
+            : classTestSessions.filter(s => reportStudents.some(st => this.isSessionOfStudent(s, st)));
+
+          // Không cộng trùng thời gian Quiz (Flashcard lấy từ study_sessions, Quiz lấy từ test_sessions)
+          const totalFlashcardSecs = scopedStudySessions.filter(s => s.activity_type === 'flashcard').reduce((acc, s) => acc + (s.duration_seconds || 0), 0);
+          const totalQuizSecs = scopedTestSessions.reduce((acc, s) => acc + (s.duration_seconds || 0), 0);
+          const totalReportSecs = totalFlashcardSecs + totalQuizSecs;
+          const totalReportMins = Math.round(totalReportSecs / 60);
+          const totalReportTimeHtml = totalReportSecs === 0
+            ? `0 <span class="text-xs font-normal text-outline">phút</span>`
+            : totalReportMins === 0
+              ? `${totalReportSecs} <span class="text-xs font-normal text-outline">giây</span>`
+              : `${totalReportMins} <span class="text-xs font-normal text-outline">phút</span>`;
+
+          return `
           <div class="flex flex-col gap-5">
             
-            <!-- Summary Stats for the whole Class -->
+            <!-- Summary Stats -->
             <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-gutter">
               <div class="bg-surface-container-lowest p-5 rounded-2xl ambient-shadow border border-outline-variant/30">
                 <div class="flex justify-between items-start mb-2">
                   <div class="w-10 h-10 rounded-xl bg-blue-500/15 text-primary flex items-center justify-center">
-                    <span class="material-symbols-outlined text-xl">groups</span>
+                    <span class="material-symbols-outlined text-xl">${isStudent ? 'person' : 'groups'}</span>
                   </div>
-                  <span class="bg-surface-container text-outline px-2 py-0.5 rounded text-[11px] font-bold">Học viên</span>
+                  <span class="bg-surface-container text-outline px-2 py-0.5 rounded text-[11px] font-bold">${isStudent ? 'Cá nhân' : 'Học viên'}</span>
                 </div>
-                <p class="text-xs text-outline uppercase font-bold">Tổng Học Sinh</p>
-                <p class="text-2xl font-bold text-on-surface mt-1">${classStudents.length} <span class="text-xs font-normal text-outline">em</span></p>
+                <p class="text-xs text-outline uppercase font-bold">${isStudent ? 'Số Bài Đã Thi' : 'Tổng Học Sinh'}</p>
+                <p class="text-2xl font-bold text-on-surface mt-1">${isStudent ? `${scopedTestSessions.length} <span class="text-xs font-normal text-outline">bài</span>` : `${reportStudents.length} <span class="text-xs font-normal text-outline">em</span>`}</p>
               </div>
 
               <div class="bg-surface-container-lowest p-5 rounded-2xl ambient-shadow border border-outline-variant/30">
@@ -5376,16 +5805,8 @@ window.App = {
                   </div>
                   <span class="bg-green-100 text-green-800 px-2 py-0.5 rounded text-[11px] font-bold">Tổng thời gian</span>
                 </div>
-                <p class="text-xs text-outline uppercase font-bold">Thời Gian Cả Lớp Đã Học</p>
-                <p class="text-2xl font-bold text-on-surface mt-1">
-                  ${(() => {
-                    const totalSecs = classStudySessions.reduce((acc, s) => acc + (s.duration_seconds || 0), 0) + classTestSessions.reduce((acc, s) => acc + (s.duration_seconds || 0), 0);
-                    const totalMins = Math.round(totalSecs / 60);
-                    if (totalSecs === 0) return `0 <span class="text-xs font-normal text-outline">phút</span>`;
-                    if (totalMins === 0) return `${totalSecs} <span class="text-xs font-normal text-outline">giây</span>`;
-                    return `${totalMins} <span class="text-xs font-normal text-outline">phút</span>`;
-                  })()}
-                </p>
+                <p class="text-xs text-outline uppercase font-bold">${isStudent ? 'Thời Gian Đã Học' : 'Thời Gian Cả Lớp Đã Học'}</p>
+                <p class="text-2xl font-bold text-on-surface mt-1">${totalReportTimeHtml}</p>
               </div>
 
               <div class="bg-surface-container-lowest p-5 rounded-2xl ambient-shadow border border-outline-variant/30">
@@ -5396,7 +5817,7 @@ window.App = {
                   <span class="bg-amber-100 text-amber-800 px-2 py-0.5 rounded text-[11px] font-bold">Flashcard</span>
                 </div>
                 <p class="text-xs text-outline uppercase font-bold">Lượt Luyện Flashcard</p>
-                <p class="text-2xl font-bold text-on-surface mt-1">${classStudySessions.filter(s => s.activity_type === 'flashcard').length} <span class="text-xs font-normal text-outline">phiên</span></p>
+                <p class="text-2xl font-bold text-on-surface mt-1">${scopedStudySessions.filter(s => s.activity_type === 'flashcard').length} <span class="text-xs font-normal text-outline">phiên</span></p>
               </div>
 
               <div class="bg-surface-container-lowest p-5 rounded-2xl ambient-shadow border border-outline-variant/30">
@@ -5406,23 +5827,29 @@ window.App = {
                   </div>
                   <span class="bg-purple-100 text-purple-800 px-2 py-0.5 rounded text-[11px] font-bold">Kiểm tra</span>
                 </div>
-                <p class="text-xs text-outline uppercase font-bold">Điểm Thi TB Toàn Lớp</p>
+                <p class="text-xs text-outline uppercase font-bold">${isStudent ? 'Điểm Thi Trung Bình' : 'Điểm Thi TB Toàn Lớp'}</p>
                 <p class="text-2xl font-bold text-on-surface mt-1">
-                  ${classTestSessions.length > 0 ? Math.round(classTestSessions.reduce((acc, s) => acc + (s.score_percentage || 0), 0) / classTestSessions.length) + '%' : '<span class="text-sm font-medium text-outline">Chưa có bài thi</span>'}
+                  ${scopedTestSessions.length > 0 ? Math.round(scopedTestSessions.reduce((acc, s) => acc + (s.score_percentage || 0), 0) / scopedTestSessions.length) + '%' : '<span class="text-sm font-medium text-outline">Chưa có bài thi</span>'}
                 </p>
               </div>
             </div>
 
             <!-- Student Detailed Table -->
             <div class="bg-surface-container-lowest rounded-2xl ambient-shadow border border-outline-variant/30 overflow-hidden">
-              <div class="p-5 border-b border-outline-variant/30 flex items-center justify-between">
+              <div class="p-5 border-b border-outline-variant/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
-                  <h4 class="font-headline-md text-base font-bold text-on-surface">Nhật Ký Học Tập & Báo Cáo Từng Học Sinh</h4>
-                  <p class="text-xs text-on-surface-variant">Lưu lại toàn bộ thời gian học sinh vào học (bao gồm luyện Flashcard và bài kiểm tra).</p>
+                  <h4 class="font-headline-md text-base font-bold text-on-surface">${isStudent ? 'Nhật Ký Học Tập Cá Nhân' : 'Nhật Ký Học Tập & Báo Cáo Từng Học Sinh'}</h4>
+                  <p class="text-xs text-on-surface-variant">Lưu lại thời gian luyện Flashcard và kết quả các bài kiểm tra.</p>
                 </div>
-                <button onclick="App.ExcelService.exportTestResults(classTestSessions)" class="bg-surface-container text-on-surface px-4 py-2 rounded-xl font-bold text-xs border border-outline-variant/40 flex items-center gap-1 hover:bg-surface-container-high">
-                  <span class="material-symbols-outlined text-sm">download</span> Xuất Báo Cáo Lớp
-                </button>
+                ${isTeacher ? `
+                  <button onclick="App.exportClassTestResults(${targetClassId})" class="bg-surface-container text-on-surface px-4 py-2 rounded-xl font-bold text-xs border border-outline-variant/40 flex items-center gap-1 hover:bg-surface-container-high whitespace-nowrap self-start sm:self-auto">
+                    <span class="material-symbols-outlined text-sm">download</span> Xuất Báo Cáo Lớp
+                  </button>
+                ` : `
+                  <button onclick="App.exportCurrentStudentExcel('${escapeJsString(state.currentUser.id)}')" class="bg-surface-container text-on-surface px-4 py-2 rounded-xl font-bold text-xs border border-outline-variant/40 flex items-center gap-1 hover:bg-surface-container-high whitespace-nowrap self-start sm:self-auto">
+                    <span class="material-symbols-outlined text-sm">download</span> Xuất Báo Cáo Cá Nhân
+                  </button>
+                `}
               </div>
 
               <div class="overflow-x-auto">
@@ -5440,17 +5867,17 @@ window.App = {
                     </tr>
                   </thead>
                   <tbody class="divide-y divide-outline-variant/20 bg-surface-container-lowest">
-                    ${classStudents.map((st, idx) => {
-                      const stStudy = classStudySessions.filter(s => this.isSessionOfStudent(s, st));
-                      const stTests = classTestSessions.filter(s => this.isSessionOfStudent(s, st));
+                    ${reportStudents.map((st, idx) => {
+                      const stStudy = scopedStudySessions.filter(s => this.isSessionOfStudent(s, st));
+                      const stTests = scopedTestSessions.filter(s => this.isSessionOfStudent(s, st));
 
                       const fcSecs = stStudy.filter(s => s.activity_type === 'flashcard').reduce((acc, s) => acc + (s.duration_seconds || 0), 0);
-                      const quizSecs = stTests.reduce((acc, s) => acc + (s.duration_seconds || 0), 0) + stStudy.filter(s => s.activity_type === 'quiz').reduce((acc, s) => acc + (s.duration_seconds || 0), 0);
+                      const quizSecs = stTests.reduce((acc, s) => acc + (s.duration_seconds || 0), 0);
                       const totalSecs = fcSecs + quizSecs;
                       const totalMins = Math.round(totalSecs / 60);
                       const displayTime = totalSecs === 0 ? '0 phút' : totalMins === 0 ? `${totalSecs}s` : `${totalMins} phút`;
 
-                      const cardsMastered = stStudy.reduce((acc, s) => acc + (s.cards_mastered || 0), 0);
+                      const cardsMastered = stStudy.filter(s => s.activity_type === 'flashcard').reduce((acc, s) => acc + (s.cards_mastered || 0), 0);
                       const testsCount = stTests.length;
                       const avgSc = testsCount > 0 ? Math.round(stTests.reduce((acc, s) => acc + (s.score_percentage || 0), 0) / testsCount) : 0;
 
@@ -5459,29 +5886,29 @@ window.App = {
                           <td class="p-4 text-center font-bold text-xs text-outline">${idx + 1}</td>
                           <td class="p-4">
                             <div class="flex items-center gap-2.5">
-                              <div class="w-8 h-8 rounded-full bg-primary/10 text-primary font-bold flex items-center justify-center text-xs">
-                                ${st.full_name.charAt(0)}
+                              <div class="w-8 h-8 rounded-full bg-primary/10 text-primary font-bold flex items-center justify-center text-xs shrink-0">
+                                ${escapeHtml(st.full_name.charAt(0))}
                               </div>
                               <div>
-                                <p class="font-bold text-on-surface text-xs sm:text-sm">${st.full_name}</p>
-                                <p class="text-[11px] text-outline">@${st.username} • ${st.email || 'Học sinh'}</p>
+                                <p class="font-bold text-on-surface text-xs sm:text-sm">${escapeHtml(st.full_name)}</p>
+                                <p class="text-[11px] text-outline">@${escapeHtml(st.username)} • ${escapeHtml(st.email || 'Học sinh')}</p>
                               </div>
                             </div>
                           </td>
-                          <td class="p-4 text-center">
+                          <td class="p-4 text-center whitespace-nowrap">
                             <span class="px-2.5 py-1 rounded-full ${totalSecs > 0 ? 'bg-blue-100 text-blue-900 font-bold' : 'bg-surface-container text-outline font-medium'} text-xs">
                               ⏱️ ${displayTime}
                             </span>
                           </td>
-                          <td class="p-4 text-center text-xs">
+                          <td class="p-4 text-center text-xs whitespace-nowrap">
                             <p class="font-bold text-primary">${stStudy.filter(s => s.activity_type === 'flashcard').length} lượt học</p>
                             <p class="text-[11px] text-outline">${cardsMastered} thẻ thuộc</p>
                           </td>
-                          <td class="p-4 text-center text-xs">
+                          <td class="p-4 text-center text-xs whitespace-nowrap">
                             <p class="font-bold text-on-surface">${testsCount} bài thi</p>
                             <p class="text-[11px] ${avgSc >= 80 ? 'text-green-700 font-bold' : 'text-outline'}">TB: ${testsCount > 0 ? avgSc + '%' : 'Chưa thi'}</p>
                           </td>
-                          <td class="p-4 text-center">
+                          <td class="p-4 text-center whitespace-nowrap">
                             ${(() => {
                               const stStreak = this.getStudentRealtimeStreak(st);
                               const todayStr = new Date().toLocaleDateString('en-CA');
@@ -5501,7 +5928,7 @@ window.App = {
                               `;
                             })()}
                           </td>
-                          <td class="p-4 text-center">
+                          <td class="p-4 text-center whitespace-nowrap">
                             ${(() => {
                               if (testsCount > 0) {
                                 if (avgSc >= 90) return '<span class="px-2.5 py-1 rounded-full text-xs font-bold bg-green-100 text-green-900 border border-green-300">Xuất sắc</span>';
@@ -5515,8 +5942,8 @@ window.App = {
                               }
                             })()}
                           </td>
-                          <td class="p-4 text-center">
-                            <button onclick="App.openStudentHistoryModal('${st.id}')" class="px-3 py-1.5 rounded-xl bg-surface-container hover:bg-primary hover:text-on-primary text-primary font-bold text-xs transition-colors">
+                          <td class="p-4 text-center whitespace-nowrap">
+                            <button onclick="App.openStudentHistoryModal('${escapeJsString(st.id)}')" class="px-3 py-1.5 rounded-xl bg-surface-container hover:bg-primary hover:text-on-primary text-primary font-bold text-xs transition-colors whitespace-nowrap">
                               Chi tiết
                             </button>
                           </td>
@@ -5526,7 +5953,10 @@ window.App = {
                   </tbody>
                 </table>
               </div>
-        ` : ''}
+            </div>
+          </div>
+          `;
+        })() : ''}
 
         <!-- TAB 0: SUBCLASSES / CHILD CLASSES (HUST20261-SƠN ONLY) -->
         ${currentTab === 'subclasses' ? `
@@ -5564,12 +5994,14 @@ window.App = {
                     </div>
                     <div class="space-y-2 pt-3 border-t border-outline-variant/30">
                       <button onclick="App.openClassDetail(${child.id})" class="w-full bg-primary text-on-primary font-bold text-xs py-2.5 rounded-xl btn-press hover-lift flex items-center justify-center gap-1.5 shadow-sm">
-                        <span class="material-symbols-outlined text-base">${isStudent ? 'auto_stories' : 'login'}</span> ${isStudent ? 'Vào Học & Thêm Từ Vựng' : 'Vào Quản Lý Lớp Nhỏ'}
+                        <span class="material-symbols-outlined text-base">${isStudent ? 'auto_stories' : 'login'}</span> ${isStudent ? 'Vào Học Lớp Nhỏ' : 'Vào Quản Lý Lớp Nhỏ'}
                       </button>
                       <div class="flex items-center gap-2">
-                        <button onclick="App.openCreateLessonModal(${child.id})" class="flex-1 bg-surface-container hover:bg-surface-container-high text-primary font-bold text-xs py-2 rounded-xl flex items-center justify-center gap-1 transition-colors border border-outline-variant/30 hover-lift">
-                          <span class="material-symbols-outlined text-sm">add</span> + Thêm Bài Học
-                        </button>
+                        ${isTeacher ? `
+                          <button onclick="App.openCreateLessonModal(${child.id})" class="flex-1 bg-surface-container hover:bg-surface-container-high text-primary font-bold text-xs py-2 rounded-xl flex items-center justify-center gap-1 transition-colors border border-outline-variant/30 hover-lift">
+                            <span class="material-symbols-outlined text-sm">add</span> Thêm Bài Học
+                          </button>
+                        ` : ''}
                         <button onclick="App.openClassDetail(${child.id}, 'vocabulary')" class="flex-1 bg-surface-container hover:bg-surface-container-high text-on-surface font-bold text-xs py-2 rounded-xl flex items-center justify-center gap-1 transition-colors border border-outline-variant/30">
                           <span class="material-symbols-outlined text-sm">menu_book</span> Kho Từ (${childVocab.length})
                         </button>
@@ -5605,37 +6037,40 @@ window.App = {
   // 4. Lessons View (Admin, Teacher & Student)
   renderLessonsView() {
     const isStudent = state.currentUser?.role === 'student';
-    const targetClassId = isStudent ? Number(state.currentUser.class_id || 1) : Number(state.selectedClassId);
-    const activeClass = state.classes.find(c => c.id === targetClassId) || state.classes[0] || { name: "Lớp học" };
-    const classLessons = state.lessons.filter(l => l.class_id === targetClassId);
+    const canEdit = !isStudent;
+    const targetClassId = this.getEffectiveClassId();
+    const activeClass = state.classes.find(c => Number(c.id) === targetClassId) || state.classes[0] || { name: "Lớp học" };
+    const classLessons = state.lessons.filter(l => Number(l.class_id) === targetClassId);
 
     return `
-      <div class="flex-1 flex flex-col gap-stack-lg max-w-container-max mx-auto w-full">
+      <div class="flex-1 min-w-0 max-w-full flex flex-col gap-stack-lg max-w-container-max mx-auto w-full">
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <div class="flex items-center gap-2 text-primary font-bold text-xs mb-1">
               <span class="material-symbols-outlined text-base">school</span>
-              <span>LỚP HỌC: ${activeClass.name}</span>
+              <span>LỚP HỌC: ${escapeHtml(activeClass.name)}</span>
             </div>
-            <h2 class="font-display-lg text-headline-lg md:text-display-lg text-on-surface">Quản lý Bài học & Chuyên đề</h2>
-            <p class="font-body-md text-sm text-on-surface-variant">Danh mục chuyên đề & bài học cho ${activeClass.name}.</p>
+            <h2 class="font-display-lg text-headline-lg md:text-display-lg text-on-surface">${isStudent ? 'Bài Học & Chuyên Đề' : 'Quản lý Bài học & Chuyên đề'}</h2>
+            <p class="font-body-md text-sm text-on-surface-variant">Danh mục chuyên đề & bài học cho ${escapeHtml(activeClass.name)}.</p>
           </div>
           <div class="flex items-center gap-3 flex-wrap">
             <button onclick="App.openMultiLessonQuizModal(${targetClassId})" class="bg-gradient-to-r from-secondary to-secondary-container text-on-secondary px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift shadow-sm">
               <span class="material-symbols-outlined text-sm">checklist</span> 🎯 Thi Nhiều Bài Học
             </button>
-            <button onclick="App.openCreateVocabularyModal(null, ${targetClassId})" class="bg-secondary-container text-on-secondary-container px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift shadow-sm">
-              <span class="material-symbols-outlined text-sm">add_circle</span> + Thêm Từ Vựng
-            </button>
-            <button onclick="App.openCreateLessonModal(${targetClassId})" class="bg-primary text-on-primary px-5 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift shadow-sm">
-              <span class="material-symbols-outlined text-sm">add</span> + Thêm Bài Học Mới
-            </button>
+            ${canEdit ? `
+              <button onclick="App.openCreateVocabularyModal(null, ${targetClassId})" class="bg-secondary-container text-on-secondary-container px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift shadow-sm">
+                <span class="material-symbols-outlined text-sm">add_circle</span> + Thêm Từ Vựng
+              </button>
+              <button onclick="App.openCreateLessonModal(${targetClassId})" class="bg-primary text-on-primary px-5 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift shadow-sm">
+                <span class="material-symbols-outlined text-sm">add</span> + Thêm Bài Học Mới
+              </button>
+            ` : ''}
           </div>
         </div>
 
         <div class="grid grid-cols-1 md:grid-cols-3 gap-gutter">
-          ${classLessons.map(l => {
-            const vocab = state.vocabulary.filter(v => v.lesson_id === l.id);
+          ${classLessons.length > 0 ? classLessons.map(l => {
+            const vocab = state.vocabulary.filter(v => Number(v.lesson_id) === Number(l.id));
             return `
               <div class="bg-surface-container-lowest p-6 rounded-2xl ambient-shadow border border-outline-variant/30 flex flex-col justify-between hover-lift">
                 <div>
@@ -5644,7 +6079,7 @@ window.App = {
                     <span class="text-xs text-outline">${vocab.length} từ vựng</span>
                   </div>
                   <h3 onclick="App.openLessonVocabModal(${l.id})" class="font-headline-md text-base font-bold text-on-surface mb-2 cursor-pointer hover:text-primary transition-colors flex items-center justify-between group" title="Xem toàn bộ từ vựng bài học này">
-                    <span>${l.title}</span>
+                    <span>${escapeHtml(l.title)}</span>
                     <span class="material-symbols-outlined text-sm opacity-0 group-hover:opacity-100 text-primary transition-opacity">visibility</span>
                   </h3>
                 </div>
@@ -5654,9 +6089,11 @@ window.App = {
                     <span>Xem toàn bộ từ vựng (${vocab.length})</span>
                   </button>
                   <div class="flex items-center gap-1.5 pt-2 border-t border-outline-variant/30 flex-wrap">
-                    <button onclick="App.openCreateVocabularyModal(${l.id}, ${targetClassId})" class="p-2 bg-surface-container text-primary font-bold text-xs rounded-xl hover:bg-primary hover:text-on-primary transition-colors" title="Thêm từ vào Unit này">
-                      <span class="material-symbols-outlined text-base">add</span>
-                    </button>
+                    ${canEdit ? `
+                      <button onclick="App.openCreateVocabularyModal(${l.id}, ${targetClassId})" class="p-2 bg-surface-container text-primary font-bold text-xs rounded-xl hover:bg-primary hover:text-on-primary transition-colors" title="Thêm từ vào Unit này">
+                        <span class="material-symbols-outlined text-base">add</span>
+                      </button>
+                    ` : ''}
                     <button onclick="App.startLessonFlashcard(${l.id})" class="flex-1 bg-surface-container text-primary font-bold text-xs py-2.5 rounded-xl hover:bg-primary hover:text-on-primary transition-colors text-center flex items-center justify-center gap-1">
                       <span class="material-symbols-outlined text-sm">style</span> Luyện thẻ
                     </button>
@@ -5666,14 +6103,26 @@ window.App = {
                     <button onclick="App.startNewQuiz(${l.id})" class="flex-1 bg-primary text-on-primary font-bold text-xs py-2.5 rounded-xl hover:bg-primary-container transition-colors text-center">
                       Thi thử
                     </button>
-                    <button onclick="App.deleteLesson(${l.id})" class="p-2 text-outline hover:text-error rounded-xl hover:bg-error-container/20 transition-colors" title="Xóa bài học">
-                      <span class="material-symbols-outlined text-base">delete</span>
-                    </button>
+                    ${canEdit ? `
+                      <button onclick="App.deleteLesson(${l.id})" class="p-2 text-outline hover:text-error rounded-xl hover:bg-error-container/20 transition-colors" title="Xóa bài học">
+                        <span class="material-symbols-outlined text-base">delete</span>
+                      </button>
+                    ` : ''}
                   </div>
                 </div>
               </div>
             `;
-          }).join('')}
+          }).join('') : `
+            <div class="col-span-full py-16 bg-surface-container-lowest rounded-2xl border border-outline-variant/30 text-center flex flex-col items-center justify-center">
+              <span class="material-symbols-outlined text-5xl text-outline mb-2">menu_book</span>
+              <p class="font-headline-md text-base font-bold text-on-surface">Chưa có bài học nào trong lớp này</p>
+              ${canEdit ? `
+                <button onclick="App.openCreateLessonModal(${targetClassId})" class="mt-3 bg-primary text-on-primary px-5 py-2.5 rounded-xl font-bold text-xs btn-press">
+                  + Tạo Bài Học Đầu Tiên
+                </button>
+              ` : '<p class="text-xs text-outline mt-1">Giáo viên chưa thêm bài học vào lớp của em.</p>'}
+            </div>
+          `}
         </div>
       </div>
     `;
@@ -5682,50 +6131,56 @@ window.App = {
   // 5. Vocabulary Inventory View (Class-Scoped for Student)
   renderVocabularyView() {
     const isStudent = state.currentUser?.role === 'student';
-    const targetClassId = isStudent ? Number(state.currentUser.class_id || 1) : Number(state.selectedClassId);
-    const activeClass = state.classes.find(c => c.id === targetClassId) || state.classes[0] || { name: "Lớp học" };
-    const classLessons = state.lessons.filter(l => l.class_id === targetClassId);
-    
+    const canEdit = !isStudent;
+    const targetClassId = this.getEffectiveClassId();
+    const activeClass = state.classes.find(c => Number(c.id) === targetClassId) || state.classes[0] || { name: "Lớp học" };
+    const managedClasses = this.getManagedClasses(state.currentUser);
+    const classLessons = state.lessons.filter(l => Number(l.class_id) === targetClassId);
+    const searchLower = String(state.searchQuery || '').trim().toLowerCase();
+
     const filteredVocab = state.vocabulary.filter(v => {
-      const matchClass = v.class_id === targetClassId;
-      const matchLesson = !state.selectedLessonId || v.lesson_id === Number(state.selectedLessonId);
+      const matchClass = Number(v.class_id) === targetClassId;
+      const matchLesson = !state.selectedLessonId || Number(v.lesson_id) === Number(state.selectedLessonId);
       const matchGrammar = state.filterGrammar === 'all' 
         ? true 
         : state.filterGrammar === 'grammar' 
           ? Boolean(v.is_grammar) 
           : !Boolean(v.is_grammar);
-      const matchSearch = !state.searchQuery || 
-        v.word.toLowerCase().includes(state.searchQuery.toLowerCase()) || 
-        v.meaning.toLowerCase().includes(state.searchQuery.toLowerCase());
+      const matchSearch = !searchLower || 
+        (v.word || '').toLowerCase().includes(searchLower) || 
+        (v.meaning || '').toLowerCase().includes(searchLower) ||
+        (v.ipa || '').toLowerCase().includes(searchLower);
       return matchClass && matchLesson && matchGrammar && matchSearch;
     });
 
     return `
-      <div class="flex-1 flex flex-col gap-stack-lg max-w-container-max mx-auto w-full">
+      <div class="flex-1 min-w-0 max-w-full flex flex-col gap-stack-lg max-w-container-max mx-auto w-full">
         <!-- Header -->
         <div class="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div>
             <div class="flex items-center gap-2 text-primary font-bold text-xs mb-1">
               <span class="material-symbols-outlined text-base">school</span>
-              <span>KHO TỪ VỰNG: ${activeClass.name}</span>
+              <span>KHO TỪ VỰNG: ${escapeHtml(activeClass.name)}</span>
             </div>
             <h2 class="font-display-lg text-headline-lg md:text-display-lg text-on-surface">Kho Từ Vựng Tiếng Anh</h2>
             <p class="font-body-md text-sm text-on-surface-variant">
-              ${isStudent ? `Toàn bộ từ vựng & cấu trúc dành riêng cho lớp ${activeClass.name}.` : 'Được cách ly riêng biệt theo từng lớp học.'}
+              ${isStudent ? `Toàn bộ từ vựng & cấu trúc dành riêng cho ${escapeHtml(activeClass.name)}.` : 'Được cách ly riêng biệt theo từng lớp học.'}
             </p>
           </div>
 
           <div class="flex items-center gap-2.5 flex-wrap">
-            <button onclick="App.startLessonFlashcard(state.selectedLessonId)" class="bg-secondary-container text-on-secondary-container px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift shadow-sm">
+            <button onclick="App.startLessonFlashcard(App.state.selectedLessonId)" class="bg-secondary-container text-on-secondary-container px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 hover-lift shadow-sm">
               <span class="material-symbols-outlined text-sm">style</span> Luyện Flashcard
             </button>
-            <button onclick="App.openCreateVocabularyModal()" class="bg-primary text-on-primary px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift shadow-sm">
-              <span class="material-symbols-outlined text-sm">add_circle</span> + Thêm 1 Từ
-            </button>
-            <button onclick="App.openBatchTableModal()" class="bg-primary-container text-on-primary-container px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift shadow-sm">
-              <span class="material-symbols-outlined text-sm">table_rows</span> + Thêm Dạng Bảng
-            </button>
-            <button onclick="App.ExcelService.exportVocabulary(filteredVocab)" class="bg-surface-container text-on-surface px-4 py-2.5 rounded-xl font-bold text-xs border border-outline-variant/40 flex items-center gap-1.5 hover:bg-surface-container-high">
+            ${canEdit ? `
+              <button onclick="App.openCreateVocabularyModal(null, ${targetClassId})" class="bg-primary text-on-primary px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift shadow-sm">
+                <span class="material-symbols-outlined text-sm">add_circle</span> + Thêm 1 Từ
+              </button>
+              <button onclick="App.openBatchTableModal()" class="bg-primary-container text-on-primary-container px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift shadow-sm">
+                <span class="material-symbols-outlined text-sm">table_rows</span> + Thêm Dạng Bảng
+              </button>
+            ` : ''}
+            <button onclick="App.exportFilteredVocabulary()" class="bg-surface-container text-on-surface px-4 py-2.5 rounded-xl font-bold text-xs border border-outline-variant/40 flex items-center gap-1.5 hover:bg-surface-container-high">
               <span class="material-symbols-outlined text-sm">download</span> Xuất Excel
             </button>
           </div>
@@ -5733,12 +6188,12 @@ window.App = {
 
         <!-- Filters Bar -->
         <div class="bg-surface-container-lowest p-4 rounded-2xl ambient-shadow border border-outline-variant/30 flex flex-col md:flex-row items-center gap-3">
-          ${!isStudent ? `
+          ${!isStudent && managedClasses.length > 0 ? `
             <select 
               onchange="App.selectClass(this.value)"
-              class="w-full md:w-60 py-2.5 px-3 bg-surface-container-low border border-outline-variant/40 rounded-xl text-xs font-bold text-primary focus:outline-none"
+              class="w-full md:w-60 py-2.5 pl-3 pr-8 bg-surface-container-low border border-outline-variant/40 rounded-xl text-xs font-bold text-primary focus:outline-none"
             >
-              ${state.classes.map(c => `<option value="${c.id}" ${c.id === state.selectedClassId ? 'selected' : ''}>Lớp: ${c.name}</option>`).join('')}
+              ${managedClasses.map(c => `<option value="${c.id}" ${Number(c.id) === targetClassId ? 'selected' : ''}>Lớp: ${escapeHtml(c.name)}</option>`).join('')}
             </select>
           ` : ''}
 
@@ -5746,79 +6201,89 @@ window.App = {
             <span class="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-outline">search</span>
             <input 
               type="text" 
+              id="vocab-search-input"
               placeholder="Tìm kiếm từ vựng, phiên âm hoặc nghĩa tiếng Việt..." 
-              value="${state.searchQuery}"
-              oninput="App.state.searchQuery = this.value; App.render();"
+              value="${escapeHtml(state.searchQuery)}"
+              oninput="App.handleSearchInput('searchQuery', this.value, this)"
               class="w-full pl-10 pr-4 py-2 bg-surface-container-low border border-outline-variant/40 rounded-xl text-xs focus:outline-none focus:border-primary"
             />
           </div>
 
           <select 
             onchange="App.state.selectedLessonId = this.value ? Number(this.value) : null; App.updateStudyList(); App.render();"
-            class="w-full md:w-52 py-2.5 px-3 bg-surface-container-low border border-outline-variant/40 rounded-xl text-xs focus:outline-none"
+            class="w-full md:w-52 py-2.5 pl-3 pr-8 bg-surface-container-low border border-outline-variant/40 rounded-xl text-xs focus:outline-none"
           >
             <option value="">Tất cả bài học lớp này</option>
-            ${classLessons.map(l => `<option value="${l.id}" ${state.selectedLessonId === l.id ? 'selected' : ''}>${l.title}</option>`).join('')}
+            ${classLessons.map(l => `<option value="${l.id}" ${Number(state.selectedLessonId) === Number(l.id) ? 'selected' : ''}>${escapeHtml(l.title)}</option>`).join('')}
           </select>
         </div>
 
         <!-- Vocabulary Cards Grid -->
         <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-gutter">
           ${filteredVocab.length > 0 ? filteredVocab.map(item => {
-            const lessonObj = classLessons.find(l => l.id === item.lesson_id);
+            const lessonObj = classLessons.find(l => Number(l.id) === Number(item.lesson_id));
             const lessonLabel = lessonObj ? lessonObj.title : `Unit #${item.lesson_id}`;
-            const safeWord = item.word.replace(/'/g, "\\'");
+            const safeWordJs = escapeJsString(item.word);
+            const isKnown = state.knownWords.has(item.id);
 
             return `
-              <div class="bg-surface-container-lowest p-6 rounded-2xl ambient-shadow border border-outline-variant/30 flex flex-col justify-between hover-lift group">
+              <div class="bg-surface-container-lowest p-6 rounded-2xl ambient-shadow border ${isKnown ? 'border-green-300/80' : 'border-outline-variant/30'} flex flex-col justify-between hover-lift group">
                 <div>
                   <div class="flex items-start justify-between gap-2 mb-2">
-                    <div>
-                      <h3 class="font-headline-md text-lg font-bold text-primary flex items-center gap-2">
-                        ${item.word}
-                        <button onclick="App.speakWord('${safeWord}')" class="w-7 h-7 rounded-full bg-primary/10 text-primary hover:bg-primary hover:text-on-primary flex items-center justify-center transition-colors" title="Nghe phát âm">
+                    <div class="min-w-0">
+                      <h3 class="font-headline-md text-lg font-bold text-primary flex items-center gap-2 flex-wrap">
+                        <span class="break-words">${escapeHtml(item.word)}</span>
+                        <button onclick="App.speakWord('${safeWordJs}')" class="w-7 h-7 rounded-full bg-primary/10 text-primary hover:bg-primary hover:text-on-primary flex items-center justify-center transition-colors shrink-0" title="Nghe phát âm">
                           <span class="material-symbols-outlined text-sm">volume_up</span>
                         </button>
                       </h3>
-                      <span class="font-mono text-xs text-outline">${item.ipa || ''}</span>
+                      <span class="font-mono text-xs text-outline">${escapeHtml(item.ipa || '')}</span>
                     </div>
-                    <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold ${item.is_grammar ? 'bg-amber-100 text-amber-800' : 'bg-primary-container/20 text-primary'}">
-                      ${item.is_grammar ? 'Ngữ pháp' : 'Từ vựng'}
-                    </span>
+                    <div class="flex flex-col items-end gap-1 shrink-0">
+                      <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold ${item.is_grammar ? 'bg-amber-100 text-amber-800' : 'bg-primary-container/20 text-primary'}">
+                        ${item.is_grammar ? 'Ngữ pháp' : 'Từ vựng'}
+                      </span>
+                      ${isKnown ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-green-100 text-green-800">✓ Đã thuộc</span>' : ''}
+                    </div>
                   </div>
 
-                  <div class="my-3">
-                    <p class="font-body-md text-on-surface font-medium text-xs leading-relaxed">${item.meaning}</p>
+                  <div class="my-3 space-y-1.5">
+                    <p class="font-body-md text-on-surface font-medium text-xs leading-relaxed">${escapeHtml(item.meaning)}</p>
+                    ${item.example ? `<p class="text-[11px] italic text-on-surface-variant bg-surface-container-low/70 px-2.5 py-1.5 rounded-lg border border-outline-variant/20">"${escapeHtml(item.example)}"</p>` : ''}
                   </div>
                 </div>
 
-                <div class="flex items-center justify-between pt-3 border-t border-outline-variant/30 text-xs text-outline mt-2">
-                  <span class="truncate max-w-[140px] text-[11px]" title="${lessonLabel}">${lessonLabel}</span>
-                  <div class="flex items-center gap-2.5">
-                    <button onclick="App.openEditVocabularyModal(${item.id})" class="text-primary hover:underline font-bold text-xs flex items-center gap-0.5" title="Chỉnh sửa từ vựng này">
-                      <span class="material-symbols-outlined text-sm">edit</span>
-                      <span>Sửa</span>
-                    </button>
-                    <button onclick="App.deleteVocabulary(${item.id}, '${safeWord}')" class="text-error hover:underline font-bold text-xs flex items-center gap-0.5" title="Xóa từ này">
-                      <span class="material-symbols-outlined text-sm">delete</span>
-                      <span>Xóa</span>
-                    </button>
-                  </div>
+                <div class="flex items-center justify-between pt-3 border-t border-outline-variant/30 text-xs text-outline mt-2 gap-2">
+                  <span class="truncate max-w-[160px] text-[11px]" title="${escapeHtml(lessonLabel)}">${escapeHtml(lessonLabel)}</span>
+                  ${canEdit ? `
+                    <div class="flex items-center gap-2.5 shrink-0">
+                      <button onclick="App.openEditVocabularyModal(${item.id})" class="text-primary hover:underline font-bold text-xs flex items-center gap-0.5" title="Chỉnh sửa từ vựng này">
+                        <span class="material-symbols-outlined text-sm">edit</span>
+                        <span>Sửa</span>
+                      </button>
+                      <button onclick="App.deleteVocabulary(${item.id}, '${safeWordJs}')" class="text-error hover:underline font-bold text-xs flex items-center gap-0.5" title="Xóa từ này">
+                        <span class="material-symbols-outlined text-sm">delete</span>
+                        <span>Xóa</span>
+                      </button>
+                    </div>
+                  ` : ''}
                 </div>
               </div>
             `;
           }).join('') : `
             <div class="col-span-full py-16 bg-surface-container-lowest rounded-2xl border border-outline-variant/30 text-center flex flex-col items-center justify-center">
               <span class="material-symbols-outlined text-5xl text-outline mb-2">menu_book</span>
-              <p class="font-headline-md text-base font-bold text-on-surface">Chưa có từ vựng nào trong lớp/bài học này</p>
-              <div class="flex items-center gap-3 mt-3">
-                <button onclick="App.openCreateVocabularyModal()" class="bg-primary text-on-primary px-5 py-2.5 rounded-xl font-bold text-xs btn-press">
-                  + Thêm 1 Từ Vựng Ngay
-                </button>
-                <button onclick="App.openBatchTableModal()" class="bg-surface-container text-primary px-5 py-2.5 rounded-xl font-bold text-xs border border-primary/30">
-                  + Thêm Từ Dạng Bảng
-                </button>
-              </div>
+              <p class="font-headline-md text-base font-bold text-on-surface">${searchLower ? 'Không tìm thấy từ vựng khớp với từ khóa' : 'Chưa có từ vựng nào trong lớp/bài học này'}</p>
+              ${canEdit && !searchLower ? `
+                <div class="flex items-center gap-3 mt-3 flex-wrap justify-center">
+                  <button onclick="App.openCreateVocabularyModal(null, ${targetClassId})" class="bg-primary text-on-primary px-5 py-2.5 rounded-xl font-bold text-xs btn-press">
+                    + Thêm 1 Từ Vựng Ngay
+                  </button>
+                  <button onclick="App.openBatchTableModal()" class="bg-surface-container text-primary px-5 py-2.5 rounded-xl font-bold text-xs border border-primary/30">
+                    + Thêm Từ Dạng Bảng
+                  </button>
+                </div>
+              ` : ''}
             </div>
           `}
         </div>
@@ -5829,18 +6294,18 @@ window.App = {
   // 6. Flashcards 3D View (Lesson-Specific & Class-Wide)
   renderFlashcardsView() {
     const isStudent = state.currentUser?.role === 'student';
-    const isAssistant = state.currentUser?.role === 'assistant_teacher';
-    const targetClassId = (isStudent || isAssistant) ? Number(state.currentUser.class_id || 1) : Number(state.selectedClassId);
-    const activeClass = state.classes.find(c => c.id === targetClassId) || state.classes[0] || { name: "Lớp học" };
-    const classLessons = state.lessons.filter(l => l.class_id === targetClassId);
-    const classVocab = state.vocabulary.filter(v => v.class_id === targetClassId);
+    const canEdit = !isStudent;
+    const targetClassId = this.getEffectiveClassId();
+    const activeClass = state.classes.find(c => Number(c.id) === targetClassId) || state.classes[0] || { name: "Lớp học" };
+    const classLessons = state.lessons.filter(l => Number(l.class_id) === targetClassId);
+    const classVocab = state.vocabulary.filter(v => Number(v.class_id) === targetClassId);
 
     const list = state.studyList || [];
-    const activeLesson = state.selectedLessonId ? classLessons.find(l => l.id === state.selectedLessonId) : null;
+    const activeLesson = state.selectedLessonId ? classLessons.find(l => Number(l.id) === Number(state.selectedLessonId)) : null;
 
     if (list.length === 0) {
       return `
-        <div class="flex-1 flex flex-col items-center justify-center p-8 md:p-12 text-center max-w-lg mx-auto">
+        <div class="flex-1 flex flex-col items-center justify-center p-6 md:p-12 text-center max-w-lg mx-auto">
           <button onclick="App.safeGoBack('dashboard')" class="mb-4 flex items-center gap-1.5 px-4 py-2 rounded-xl bg-surface-container text-on-surface font-bold text-xs hover-lift">
             <span class="material-symbols-outlined text-base">arrow_back</span> Về Menu
           </button>
@@ -5850,33 +6315,35 @@ window.App = {
           </div>
 
           <h2 class="font-headline-md text-lg font-bold text-on-surface">
-            ${activeLesson ? `Chưa có từ vựng trong ${activeLesson.title}` : `Chưa có từ vựng nào trong ${activeClass.name}`}
+            ${activeLesson ? `Chưa có từ vựng trong ${escapeHtml(activeLesson.title)}` : `Chưa có từ vựng nào trong ${escapeHtml(activeClass.name)}`}
           </h2>
-          <p class="text-xs text-outline mt-1 mb-5">Chọn bài học khác hoặc thêm từ vựng mới để bắt đầu luyện Flashcard 3D.</p>
+          <p class="text-xs text-outline mt-1 mb-5">Chọn bài học khác${canEdit ? ' hoặc thêm từ vựng mới' : ''} để bắt đầu luyện Flashcard 3D.</p>
 
           <!-- Lesson Switcher Dropdown -->
           <div class="w-full mb-4">
             <select 
               onchange="App.selectFlashcardLesson(this.value)" 
-              class="w-full py-2.5 px-3.5 bg-surface-container-low border border-primary/30 rounded-xl text-xs font-bold text-primary focus:outline-none"
+              class="w-full py-2.5 pl-3.5 pr-8 bg-surface-container-low border border-primary/30 rounded-xl text-xs font-bold text-primary focus:outline-none"
             >
               <option value="">📚 Toàn bộ bài học (${classVocab.length} từ)</option>
               ${classLessons.map(l => `
-                <option value="${l.id}" ${state.selectedLessonId === l.id ? 'selected' : ''}>
-                  📖 ${l.title} (${classVocab.filter(v => v.lesson_id === l.id).length} từ)
+                <option value="${l.id}" ${Number(state.selectedLessonId) === Number(l.id) ? 'selected' : ''}>
+                  📖 ${escapeHtml(l.title)} (${classVocab.filter(v => Number(v.lesson_id) === Number(l.id)).length} từ)
                 </option>
               `).join('')}
             </select>
           </div>
 
-          <div class="flex items-center gap-3">
-            <button onclick="App.openCreateVocabularyModal(${state.selectedLessonId || 'null'})" class="bg-primary text-on-primary px-5 py-2.5 rounded-xl font-bold text-xs btn-press hover-lift">
-              + Thêm Từ Vựng Ngay
-            </button>
-            <button onclick="App.openBatchTableModal()" class="bg-surface-container text-primary px-4 py-2.5 rounded-xl font-bold text-xs border border-primary/30">
-              Bảng Nhập Từ
-            </button>
-          </div>
+          ${canEdit ? `
+            <div class="flex items-center gap-3 flex-wrap justify-center">
+              <button onclick="App.openCreateVocabularyModal(${state.selectedLessonId || 'null'}, ${targetClassId})" class="bg-primary text-on-primary px-5 py-2.5 rounded-xl font-bold text-xs btn-press hover-lift">
+                + Thêm Từ Vựng Ngay
+              </button>
+              <button onclick="App.openBatchTableModal()" class="bg-surface-container text-primary px-4 py-2.5 rounded-xl font-bold text-xs border border-primary/30">
+                Bảng Nhập Từ
+              </button>
+            </div>
+          ` : ''}
         </div>
       `;
     }
@@ -5884,49 +6351,58 @@ window.App = {
     const currentWord = list[state.flashcardIndex] || list[0];
     const progressPct = Math.round(((state.flashcardIndex + 1) / list.length) * 100);
     const isHUST = this.isHUSTClass(targetClassId);
+    const currentStreak = this.getStudentRealtimeStreak(state.currentUser);
+    const uniqueWordIds = new Set(list.map(w => w.id));
+    let knownInDeckCount = 0;
+    uniqueWordIds.forEach(id => { if (state.knownWords.has(id)) knownInDeckCount++; });
+    const isCurrentKnown = state.knownWords.has(currentWord.id);
+    const safeWordJs = escapeJsString(currentWord.word);
 
     return `
-      <div class="flex-1 flex flex-col items-center max-w-3xl md:max-w-4xl mx-auto w-full gap-stack-md">
+      <div class="flex-1 flex flex-col items-center max-w-3xl md:max-w-4xl mx-auto w-full gap-stack-md pb-6">
         <!-- Top Navigation Bar & Lesson Selector -->
-        <div class="w-full flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 bg-surface-container-lowest p-4 rounded-2xl ambient-shadow border border-outline-variant/30">
-          <div class="flex items-center gap-2">
-            <button onclick="App.safeGoBack('dashboard')" class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-surface-container hover:bg-surface-container-high text-on-surface font-bold text-xs transition-all hover-lift">
+        <div class="w-full flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 bg-surface-container-lowest p-3.5 sm:p-4 rounded-2xl ambient-shadow border border-outline-variant/30">
+          <div class="flex items-center gap-2 min-w-0">
+            <button onclick="App.safeGoBack('dashboard')" class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-surface-container hover:bg-surface-container-high text-on-surface font-bold text-xs transition-all hover-lift shrink-0 whitespace-nowrap">
               <span class="material-symbols-outlined text-base">arrow_back</span>
               <span>Về Menu</span>
             </button>
             
-            <div class="text-left">
-              <span class="text-[10px] font-bold text-primary uppercase block">${activeClass.name}</span>
-              <h2 class="font-headline-md text-xs font-bold text-on-surface">Thẻ ${state.flashcardIndex + 1} / ${list.length}</h2>
+            <div class="text-left min-w-0">
+              <span class="text-[10px] font-bold text-primary uppercase block truncate">${escapeHtml(activeClass.name)}</span>
+              <h2 class="font-headline-md text-xs font-bold text-on-surface whitespace-nowrap">Thẻ ${state.flashcardIndex + 1} / ${list.length}</h2>
             </div>
           </div>
 
           <!-- Unit Selector Dropdown -->
-          <div class="flex items-center gap-2">
+          <div class="flex items-center gap-2 flex-wrap sm:flex-nowrap min-w-0">
             <select 
               onchange="App.selectFlashcardLesson(this.value)" 
-              class="py-2 px-3 bg-surface-container-low border border-primary/30 rounded-xl text-xs font-bold text-primary focus:outline-none"
+              class="flex-1 sm:flex-initial min-w-0 max-w-full sm:max-w-[240px] py-2 pl-3 pr-8 bg-surface-container-low border border-primary/30 rounded-xl text-xs font-bold text-primary focus:outline-none truncate"
             >
               <option value="">📚 Toàn bộ lớp (${classVocab.length} từ)</option>
               ${classLessons.map(l => `
-                <option value="${l.id}" ${state.selectedLessonId === l.id ? 'selected' : ''}>
-                  📖 ${l.title} (${classVocab.filter(v => v.lesson_id === l.id).length} từ)
+                <option value="${l.id}" ${Number(state.selectedLessonId) === Number(l.id) ? 'selected' : ''}>
+                  📖 ${escapeHtml(l.title)} (${classVocab.filter(v => Number(v.lesson_id) === Number(l.id)).length} từ)
                 </option>
               `).join('')}
             </select>
 
-            <span class="text-xs font-bold text-secondary bg-secondary-container/20 px-2.5 py-1.5 rounded-xl flex items-center gap-1 whitespace-nowrap">
-              <span class="material-symbols-outlined text-sm">local_fire_department</span> Chuỗi 12 ngày
+            <span class="text-xs font-bold text-secondary bg-secondary-container/20 px-2.5 py-1.5 rounded-xl flex items-center gap-1 whitespace-nowrap shrink-0">
+              <span class="material-symbols-outlined text-sm">local_fire_department</span> Chuỗi ${currentStreak} ngày
             </span>
           </div>
         </div>
 
         <!-- Active Topic Badge -->
-        <div class="w-full flex items-center justify-between px-1 text-xs">
-          <span class="text-outline font-semibold">
-            Đang luyện: <strong class="text-primary">${activeLesson ? activeLesson.title : 'Tất cả bài học trong lớp'}</strong>
+        <div class="w-full flex flex-wrap items-center justify-between gap-2 px-1 text-xs">
+          <span class="text-outline font-semibold truncate">
+            Đang luyện: <strong class="text-primary">${activeLesson ? escapeHtml(activeLesson.title) : 'Tất cả bài học trong lớp'}</strong>
           </span>
-          <span class="text-primary font-bold">${progressPct}% Hoàn thành</span>
+          <div class="flex items-center gap-3 shrink-0">
+            <span class="text-green-700 font-bold">✓ Đã thuộc: ${knownInDeckCount}/${uniqueWordIds.size}</span>
+            <span class="text-primary font-bold">${progressPct}%</span>
+          </div>
         </div>
 
         <!-- Progress Bar -->
@@ -5935,30 +6411,34 @@ window.App = {
         </div>
 
         <!-- 3D Card (Thiết kế rộng rãi, hiển thị đầy đủ thông tin chuyên ngành) -->
-        <div class="w-full perspective-1000 my-2">
+        <div class="w-full perspective-1000 my-1">
           <div 
             id="main-flashcard" 
             onclick="App.flipFlashcard()" 
-            class="flashcard w-full min-h-[380px] h-auto md:h-[420px] relative cursor-pointer transform-style-3d transition-transform duration-500 rounded-3xl"
+            class="flashcard ${state.flashcardFlipped ? 'is-flipped' : ''} w-full min-h-[340px] sm:min-h-[380px] h-auto md:h-[420px] relative cursor-pointer transform-style-3d transition-transform duration-500 rounded-3xl"
           >
             <!-- Front -->
-            <div class="flashcard-inner absolute inset-0 bg-surface-container-lowest rounded-3xl p-6 sm:p-8 ambient-shadow border-2 border-primary/20 flex flex-col justify-between backface-hidden">
-              <div class="flex justify-between items-center text-xs text-outline">
+            <div class="flashcard-inner absolute inset-0 bg-surface-container-lowest rounded-3xl p-5 sm:p-8 ambient-shadow border-2 ${isCurrentKnown ? 'border-green-400/60' : 'border-primary/20'} flex flex-col justify-between backface-hidden">
+              <div class="flex justify-between items-center gap-2 text-xs text-outline flex-wrap">
                 <span class="font-bold text-primary uppercase flex items-center gap-1">
                   <span class="material-symbols-outlined text-sm">touch_app</span> Mặt trước (Bấm để lật)
                 </span>
-                <span class="px-2.5 py-0.5 rounded-full bg-surface-container font-semibold">
-                  ${isHUST ? 'Thuật ngữ HUST' : (currentWord.is_grammar ? 'Ngữ pháp' : 'Từ vựng')}
-                </span>
+                <div class="flex items-center gap-1.5 flex-wrap">
+                  ${currentWord._isReviewCard ? '<span class="px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900 font-bold text-[11px]">🔁 Ôn lại</span>' : ''}
+                  ${isCurrentKnown ? '<span class="px-2.5 py-0.5 rounded-full bg-green-100 text-green-800 font-bold text-[11px]">✓ Đã thuộc</span>' : ''}
+                  <span class="px-2.5 py-0.5 rounded-full bg-surface-container font-semibold">
+                    ${isHUST ? 'Thuật ngữ HUST' : (currentWord.is_grammar ? 'Ngữ pháp' : 'Từ vựng')}
+                  </span>
+                </div>
               </div>
-              <div class="text-center my-auto px-4">
-                <h1 class="font-display-lg text-3xl sm:text-5xl font-black text-primary tracking-tight mb-3">
-                  ${currentWord.word}
+              <div class="text-center my-auto px-2 sm:px-4">
+                <h1 class="font-display-lg text-3xl sm:text-5xl font-black text-primary tracking-tight mb-3 break-words">
+                  ${escapeHtml(currentWord.word)}
                 </h1>
                 ${!isHUST ? `
-                  <p class="font-mono text-base text-outline mb-4">${currentWord.ipa || ''}</p>
+                  <p class="font-mono text-base text-outline mb-4">${escapeHtml(currentWord.ipa || '')}</p>
                 ` : ''}
-                <button onclick="event.stopPropagation(); App.speakWord('${currentWord.word}')" class="w-12 h-12 rounded-full bg-primary/10 text-primary hover:bg-primary hover:text-on-primary flex items-center justify-center transition-all shadow-sm mx-auto" title="Nghe phát âm">
+                <button onclick="event.stopPropagation(); App.speakWord('${safeWordJs}')" class="w-12 h-12 rounded-full bg-primary/10 text-primary hover:bg-primary hover:text-on-primary flex items-center justify-center transition-all shadow-sm mx-auto" title="Nghe phát âm">
                   <span class="material-symbols-outlined text-2xl">volume_up</span>
                 </button>
               </div>
@@ -5968,12 +6448,12 @@ window.App = {
             </div>
 
             <!-- Back -->
-            <div class="flashcard-inner absolute inset-0 bg-gradient-to-br from-surface-container-low to-surface-container-lowest rounded-3xl p-6 sm:p-8 ambient-shadow border-2 border-secondary/40 flex flex-col justify-between backface-hidden rotate-y-180 overflow-y-auto">
+            <div class="flashcard-inner absolute inset-0 bg-gradient-to-br from-surface-container-low to-surface-container-lowest rounded-3xl p-5 sm:p-8 ambient-shadow border-2 border-secondary/40 flex flex-col justify-between backface-hidden rotate-y-180 overflow-y-auto">
               <div class="flex justify-between items-center text-xs text-outline shrink-0 mb-2">
                 <span class="font-bold text-secondary uppercase flex items-center gap-1">
                   <span class="material-symbols-outlined text-sm">visibility</span> ${isHUST ? 'Mặt sau (Giải nghĩa chuyên ngành)' : 'Mặt sau (Giải nghĩa)'}
                 </span>
-                <button onclick="event.stopPropagation(); App.speakWord('${currentWord.word}')" class="text-primary hover:underline font-bold flex items-center gap-1">
+                <button onclick="event.stopPropagation(); App.speakWord('${safeWordJs}')" class="text-primary hover:underline font-bold flex items-center gap-1">
                   <span class="material-symbols-outlined text-sm">volume_up</span> Nghe lại
                 </button>
               </div>
@@ -5982,15 +6462,15 @@ window.App = {
                 <!-- Mặt Sau Riêng Cho Lớp HUST: Term, Nghĩa tiếng Việt, Definition (EN), Definition (VN) nhỏ bên dưới -->
                 <div class="my-auto flex flex-col justify-center space-y-2.5">
                   <div class="text-center">
-                    <h2 class="font-display-lg text-2xl sm:text-3xl font-black text-primary mb-1">${currentWord.word}</h2>
-                    <h3 class="font-headline-md text-lg sm:text-xl font-bold text-emerald-700 dark:text-emerald-400">🇻🇳 ${currentWord.meaning}</h3>
+                    <h2 class="font-display-lg text-2xl sm:text-3xl font-black text-primary mb-1 break-words">${escapeHtml(currentWord.word)}</h2>
+                    <h3 class="font-headline-md text-lg sm:text-xl font-bold text-emerald-700 dark:text-emerald-400">🇻🇳 ${escapeHtml(currentWord.meaning)}</h3>
                   </div>
 
                   <!-- Definition (EN) -->
                   <div class="p-3.5 rounded-2xl bg-surface-container-lowest border border-primary/25 text-left shadow-sm">
                     <span class="text-[10px] font-bold text-primary uppercase tracking-wider block mb-1">Definition (English)</span>
                     <p class="text-sm sm:text-base font-semibold text-on-surface leading-relaxed">
-                      ${currentWord.example || '(Chưa có định nghĩa tiếng Anh)'}
+                      ${escapeHtml(currentWord.example || '(Chưa có định nghĩa tiếng Anh)')}
                     </p>
                   </div>
 
@@ -5998,17 +6478,21 @@ window.App = {
                   <div class="p-2.5 rounded-xl bg-surface-container/60 border border-outline-variant/30 text-left">
                     <span class="text-[10px] font-bold text-outline uppercase tracking-wider block mb-0.5">Định nghĩa tiếng Việt</span>
                     <p class="text-xs sm:text-sm text-on-surface-variant leading-normal">
-                      ${currentWord.ipa || '(Chưa có định nghĩa tiếng Việt)'}
+                      ${escapeHtml(currentWord.ipa || '(Chưa có định nghĩa tiếng Việt)')}
                     </p>
                   </div>
                 </div>
               ` : `
                 <!-- Mặt Sau Chuẩn Cho Các Lớp Thường -->
                 <div class="my-auto text-center space-y-3">
-                  <h3 class="font-headline-md text-2xl font-bold text-on-surface mb-2">${currentWord.meaning}</h3>
+                  <div>
+                    <p class="font-headline-md text-base font-bold text-primary">${escapeHtml(currentWord.word)}</p>
+                    ${currentWord.ipa ? `<p class="font-mono text-xs text-outline">${escapeHtml(currentWord.ipa)}</p>` : ''}
+                  </div>
+                  <h3 class="font-headline-md text-2xl font-bold text-on-surface mb-2">${escapeHtml(currentWord.meaning)}</h3>
                   ${currentWord.example ? `
                     <div class="p-3 rounded-xl bg-surface-container/60 border border-outline-variant/30 text-xs italic text-on-surface-variant max-w-md mx-auto">
-                      "${currentWord.example}"
+                      "${escapeHtml(currentWord.example)}"
                     </div>
                   ` : ''}
                 </div>
@@ -6022,25 +6506,25 @@ window.App = {
         </div>
 
         <!-- Controls & Hotkey Hints -->
-        <div class="w-full flex items-center justify-between gap-4">
-          <button onclick="App.prevFlashcard()" ${state.flashcardIndex === 0 ? 'disabled' : ''} class="px-5 py-2.5 rounded-xl bg-surface-container text-on-surface font-bold text-xs disabled:opacity-30 flex items-center gap-1 hover-lift">
+        <div class="w-full grid grid-cols-2 sm:flex sm:items-center sm:justify-between gap-2 sm:gap-4">
+          <button onclick="App.prevFlashcard()" ${state.flashcardIndex === 0 ? 'disabled' : ''} class="order-3 sm:order-1 px-3.5 sm:px-5 py-2.5 rounded-xl bg-surface-container text-on-surface font-bold text-xs disabled:opacity-30 flex items-center justify-center gap-1 hover-lift whitespace-nowrap">
             <span class="material-symbols-outlined text-sm">arrow_back</span> Trước
           </button>
-          <div class="flex items-center gap-2">
-            <button onclick="App.nextFlashcard(false)" class="px-5 py-2.5 rounded-xl bg-amber-100 text-amber-900 font-bold text-xs hover-lift">
-              Cần ôn lại
+          <div class="col-span-2 sm:col-span-1 order-1 sm:order-2 grid grid-cols-2 sm:flex items-center gap-2">
+            <button onclick="App.reviewLaterFlashcard()" class="px-3.5 sm:px-5 py-2.5 rounded-xl bg-amber-100 text-amber-900 font-bold text-xs hover-lift whitespace-nowrap text-center" title="Đưa thẻ này vào cuối vòng để ôn lại">
+              🔁 Cần ôn lại
             </button>
-            <button onclick="App.nextFlashcard(true)" class="px-6 py-2.5 rounded-xl bg-green-600 text-white font-bold text-xs btn-press hover-lift shadow-sm">
+            <button onclick="App.nextFlashcard(true)" class="px-4 sm:px-6 py-2.5 rounded-xl bg-green-600 text-white font-bold text-xs btn-press hover-lift shadow-sm whitespace-nowrap text-center">
               ✓ Đã thuộc
             </button>
           </div>
-          <button onclick="App.nextFlashcard(false)" class="px-5 py-2.5 rounded-xl bg-primary text-on-primary font-bold text-xs btn-press flex items-center gap-1 hover-lift shadow-sm">
+          <button onclick="App.nextFlashcard(false)" class="order-4 sm:order-3 px-3.5 sm:px-5 py-2.5 rounded-xl bg-primary text-on-primary font-bold text-xs btn-press flex items-center justify-center gap-1 hover-lift shadow-sm whitespace-nowrap">
             Tiếp <span class="material-symbols-outlined text-sm">arrow_forward</span>
           </button>
         </div>
 
         <!-- Hotkeys Footer -->
-        <div class="text-center text-[11px] text-outline mt-1">
+        <div class="text-center text-[11px] text-outline mt-1 hidden sm:block">
           💡 <strong>Phím tắt:</strong> [ <kbd class="font-mono font-bold">Space</kbd> ] Lật thẻ • [ <kbd class="font-mono font-bold">←</kbd> ] Thẻ trước • [ <kbd class="font-mono font-bold">→</kbd> ] / [ <kbd class="font-mono font-bold">Enter</kbd> ] Thẻ tiếp • [ <kbd class="font-mono font-bold">V</kbd> ] Đã thuộc
         </div>
       </div>
@@ -6050,7 +6534,8 @@ window.App = {
   // 7. Quiz View (NO HINTS, Prominent Back Button, 3 Formats, Instant Feedback & Audio)
   renderQuizView() {
     const questions = state.currentQuiz;
-    const activeClass = state.classes.find(c => c.id === state.selectedClassId) || state.classes[0];
+    const targetClassId = Number(state.selectedClassDetailId || this.getEffectiveClassId());
+    const activeClass = state.classes.find(c => Number(c.id) === targetClassId) || state.classes[0] || { name: "Lớp học" };
 
     if (questions.length === 0) {
       return `
@@ -6069,23 +6554,26 @@ window.App = {
     const currentQ = questions[state.quizIndex];
     const mins = Math.floor(state.quizTimer / 60).toString().padStart(2, '0');
     const secs = (state.quizTimer % 60).toString().padStart(2, '0');
+    const isMultipleChoice = currentQ.type.startsWith('multiple_choice') || currentQ.type === 'multiple_choice';
+    const safeWordJs = escapeJsString(currentQ.word);
+    const enterHandler = "if(event.key==='Enter') { if(!App.state.currentQuiz[App.state.quizIndex].is_checked) { App.checkCurrentQuestion(); } else if(App.state.quizIndex < App.state.currentQuiz.length - 1) { App.nextQuizQuestion(); } else { App.submitQuiz(); } }";
 
     return `
-      <div class="flex-1 flex flex-col items-center max-w-3xl mx-auto w-full gap-stack-md">
+      <div class="flex-1 flex flex-col items-center max-w-3xl mx-auto w-full gap-stack-md pb-6">
         <!-- Top Status Bar -->
-        <div class="w-full flex items-center justify-between bg-surface-container-lowest p-3.5 md:p-4 rounded-2xl ambient-shadow border border-outline-variant/30">
-          <button onclick="App.safeGoBack('vocabulary')" class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-surface-container hover:bg-surface-container-high text-on-surface font-bold text-xs transition-all hover-lift">
+        <div class="w-full flex items-center justify-between gap-2 bg-surface-container-lowest p-3.5 md:p-4 rounded-2xl ambient-shadow border border-outline-variant/30">
+          <button onclick="App.safeGoBack('vocabulary')" class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-surface-container hover:bg-surface-container-high text-on-surface font-bold text-xs transition-all hover-lift whitespace-nowrap shrink-0">
             <span class="material-symbols-outlined text-base">arrow_back</span>
             <span>🏠 Về Lớp</span>
           </button>
 
-          <div class="text-center">
-            <span class="text-[11px] font-bold text-primary uppercase">${activeClass.name}</span>
-            <h2 class="font-headline-md text-sm font-bold text-on-surface">Câu hỏi ${state.quizIndex + 1} / ${questions.length}</h2>
+          <div class="text-center min-w-0">
+            <span class="text-[11px] font-bold text-primary uppercase block truncate">${escapeHtml(activeClass.name)}</span>
+            <h2 class="font-headline-md text-sm font-bold text-on-surface whitespace-nowrap">Câu hỏi ${state.quizIndex + 1} / ${questions.length}</h2>
           </div>
 
-          <div class="flex items-center gap-2">
-            <div class="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-secondary-container/20 text-secondary font-mono font-bold text-xs">
+          <div class="flex items-center gap-2 shrink-0">
+            <div class="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-secondary-container/20 text-secondary font-mono font-bold text-xs whitespace-nowrap">
               <span class="material-symbols-outlined text-sm">timer</span>
               <span id="quiz-timer-display">${mins}:${secs}</span>
             </div>
@@ -6093,36 +6581,29 @@ window.App = {
         </div>
 
         <!-- Question Card -->
-        <div class="w-full bg-surface-container-lowest p-6 md:p-8 rounded-2xl ambient-shadow border border-outline-variant/30 flex flex-col gap-5">
+        <div class="w-full bg-surface-container-lowest p-5 sm:p-6 md:p-8 rounded-2xl ambient-shadow border border-outline-variant/30 flex flex-col gap-5">
           
-          <!-- Format Badge & Audio Speaker (NO HINTS, Prominent Back Button) -->
+          <!-- Format Badge & Audio Speaker (NO HINTS) -->
           <div class="flex items-center justify-between gap-3 flex-wrap">
-            <div class="flex items-center gap-2">
-              <button onclick="App.safeGoBack('vocabulary')" class="flex items-center gap-1 px-3 py-1.5 rounded-xl bg-surface-container hover:bg-surface-container-high text-on-surface font-bold text-xs transition-all hover-lift" title="Quay lại danh sách từ vựng">
-                <span class="material-symbols-outlined text-base">arrow_back</span>
-                <span>Quay lại</span>
-              </button>
-
-              <span class="px-3 py-1 rounded-full text-xs font-bold ${
-                currentQ.type === 'hust_def_to_term' ? 'bg-amber-100 text-amber-900 border border-amber-300' :
-                currentQ.type === 'type_en' ? 'bg-blue-100 text-blue-800' :
-                currentQ.type === 'type_vi' ? 'bg-purple-100 text-purple-800' :
-                currentQ.type === 'multiple_choice_word' ? 'bg-teal-100 text-teal-800' :
-                currentQ.is_grammar ? 'bg-amber-100 text-amber-900' : 'bg-green-100 text-green-800'
-              }">
-                ${
-                  currentQ.type === 'hust_def_to_term' ? '🎓 HUST2026: Nhập Term từ Definition (EN)' :
-                  currentQ.type === 'type_en' ? '✍️ Tự luận: Điền từ Tiếng Anh' :
-                  currentQ.type === 'type_vi' ? '🇻🇳 Tự luận: Điền nghĩa Tiếng Việt' :
-                  currentQ.type === 'multiple_choice_word' ? '🔤 Trắc nghiệm: Chọn từ Tiếng Anh' :
-                  currentQ.is_grammar ? '📘 Cấu trúc Ngữ pháp (Trắc nghiệm)' : '🎯 Trắc nghiệm: Chọn nghĩa Tiếng Việt'
-                }
-              </span>
-            </div>
+            <span class="px-3 py-1 rounded-full text-xs font-bold ${
+              currentQ.type === 'hust_def_to_term' ? 'bg-amber-100 text-amber-900 border border-amber-300' :
+              currentQ.type === 'type_en' ? 'bg-blue-100 text-blue-800' :
+              currentQ.type === 'type_vi' ? 'bg-purple-100 text-purple-800' :
+              currentQ.type === 'multiple_choice_word' ? 'bg-teal-100 text-teal-800' :
+              currentQ.is_grammar ? 'bg-amber-100 text-amber-900' : 'bg-green-100 text-green-800'
+            }">
+              ${
+                currentQ.type === 'hust_def_to_term' ? '🎓 HUST2026: Nhập Term từ Definition (EN)' :
+                currentQ.type === 'type_en' ? '✍️ Tự luận: Điền từ Tiếng Anh' :
+                currentQ.type === 'type_vi' ? '🇻🇳 Tự luận: Điền nghĩa Tiếng Việt' :
+                currentQ.type === 'multiple_choice_word' ? '🔤 Trắc nghiệm: Chọn từ Tiếng Anh' :
+                currentQ.is_grammar ? '📘 Cấu trúc Ngữ pháp (Trắc nghiệm)' : '🎯 Trắc nghiệm: Chọn nghĩa Tiếng Việt'
+              }
+            </span>
 
             <!-- Only show Audio button if it won't spoil the answer (or when answered) -->
             ${((currentQ.type !== 'type_en' && currentQ.type !== 'multiple_choice_word' && currentQ.type !== 'hust_def_to_term') || currentQ.is_checked) ? `
-              <button onclick="App.speakWord('${currentQ.word}')" class="w-9 h-9 rounded-full bg-primary/10 text-primary hover:bg-primary hover:text-on-primary flex items-center justify-center transition-colors" title="Phát âm từ vựng">
+              <button onclick="App.speakWord('${safeWordJs}')" class="w-9 h-9 rounded-full bg-primary/10 text-primary hover:bg-primary hover:text-on-primary flex items-center justify-center transition-colors shrink-0" title="Phát âm từ vựng">
                 <span class="material-symbols-outlined text-lg">volume_up</span>
               </button>
             ` : ''}
@@ -6131,24 +6612,24 @@ window.App = {
           <!-- Question Prompt -->
           ${currentQ.type === 'hust_def_to_term' ? `
             <div class="bg-gradient-to-br from-primary/5 via-surface-container-low to-primary/10 p-5 rounded-2xl border border-primary/20 space-y-1.5">
-              <div class="flex items-center gap-2">
+              <div class="flex items-center gap-2 flex-wrap">
                 <span class="px-2.5 py-0.5 rounded-full bg-primary/15 text-primary font-black text-[10px] uppercase tracking-wider">Definition (English)</span>
                 <span class="text-xs text-outline italic">Hãy nhập chính xác Term tương ứng:</span>
               </div>
               <p class="font-headline-md text-lg md:text-xl font-bold text-on-surface leading-relaxed pt-1">
-                ${currentQ.definition_en || currentQ.question}
+                ${escapeHtml(currentQ.definition_en || currentQ.question)}
               </p>
             </div>
           ` : `
             <h3 class="font-headline-md text-lg md:text-xl font-bold text-on-surface leading-relaxed">
-              ${currentQ.question}
+              ${escapeHtml(currentQ.question)}
             </h3>
           `}
 
-          <!-- DẠNG HUST: ĐIỀN TERM TỪ DEFINITION EN (YÊU CẦU 5) -->
+          <!-- DẠNG HUST: ĐIỀN TERM TỪ DEFINITION EN -->
           ${currentQ.type === 'hust_def_to_term' ? `
             <div class="space-y-3">
-              <div class="flex items-center gap-2">
+              <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                 <input 
                   type="text" 
                   id="quiz-text-input"
@@ -6156,18 +6637,18 @@ window.App = {
                   autocomplete="off"
                   spellcheck="false"
                   ${currentQ.is_checked ? 'readonly' : ''}
-                  value="${currentQ.user_answer || ''}"
+                  value="${escapeHtml(currentQ.user_answer || '')}"
                   placeholder="Gõ chính xác Term tiếng Anh vào đây..."
                   oninput="App.updateQuizTextInput(this.value)"
-                  onkeydown="if(event.key==='Enter') { if(!App.state.currentQuiz[App.state.quizIndex].is_checked) { App.checkCurrentQuestion(); } else { App.nextQuizQuestion(); } }"
+                  onkeydown="${enterHandler}"
                   class="flex-1 px-4 py-3 text-base font-bold rounded-xl border-2 transition-all focus:outline-none ${
                     !currentQ.is_checked ? 'bg-surface-container-low border-outline-variant/40 focus:border-primary focus:bg-white text-primary' :
                     currentQ.is_correct ? 'bg-green-50 border-green-500 text-green-800' : 'bg-red-50 border-error text-error'
                   }"
                 />
                 ${!currentQ.is_checked ? `
-                  <button onclick="App.checkCurrentQuestion()" class="bg-primary text-on-primary px-6 py-3 rounded-xl font-bold text-sm btn-press shadow-sm hover-lift">
-                    Kiểm tra
+                  <button onclick="App.checkCurrentQuestion()" class="bg-primary text-on-primary px-6 py-3 rounded-xl font-bold text-sm btn-press shadow-sm hover-lift whitespace-nowrap">
+                    Kiểm tra đáp án
                   </button>
                 ` : ''}
               </div>
@@ -6177,25 +6658,25 @@ window.App = {
           <!-- DẠNG 1: ĐIỀN TỪ TIẾNG ANH (type_en - NO HINTS) -->
           ${currentQ.type === 'type_en' ? `
             <div class="space-y-3">
-              <div class="flex items-center gap-2">
+              <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                 <input 
                   type="text" 
                   id="quiz-text-input"
                   autofocus
                   autocomplete="off"
                   ${currentQ.is_checked ? 'readonly' : ''}
-                  value="${currentQ.user_answer || ''}"
+                  value="${escapeHtml(currentQ.user_answer || '')}"
                   placeholder="Gõ từ tiếng Anh vào đây..."
                   oninput="App.updateQuizTextInput(this.value)"
-                  onkeydown="if(event.key==='Enter' && !App.state.currentQuiz[App.state.quizIndex].is_checked) App.checkCurrentQuestion();"
+                  onkeydown="${enterHandler}"
                   class="flex-1 px-4 py-3 text-base font-bold rounded-xl border-2 transition-all focus:outline-none ${
                     !currentQ.is_checked ? 'bg-surface-container-low border-outline-variant/40 focus:border-primary focus:bg-white text-primary' :
                     currentQ.is_correct ? 'bg-green-50 border-green-500 text-green-800' : 'bg-red-50 border-error text-error'
                   }"
                 />
                 ${!currentQ.is_checked ? `
-                  <button onclick="App.checkCurrentQuestion()" class="bg-primary text-on-primary px-6 py-3 rounded-xl font-bold text-sm btn-press">
-                    Kiểm tra
+                  <button onclick="App.checkCurrentQuestion()" class="bg-primary text-on-primary px-6 py-3 rounded-xl font-bold text-sm btn-press whitespace-nowrap">
+                    Kiểm tra đáp án
                   </button>
                 ` : ''}
               </div>
@@ -6205,25 +6686,25 @@ window.App = {
           <!-- DẠNG 2: ĐIỀN NGHĨA TIẾNG VIỆT (type_vi - NO HINTS) -->
           ${currentQ.type === 'type_vi' ? `
             <div class="space-y-3">
-              <div class="flex items-center gap-2">
+              <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                 <input 
                   type="text" 
                   id="quiz-text-input"
                   autofocus
                   autocomplete="off"
                   ${currentQ.is_checked ? 'readonly' : ''}
-                  value="${currentQ.user_answer || ''}"
+                  value="${escapeHtml(currentQ.user_answer || '')}"
                   placeholder="Gõ nghĩa tiếng Việt vào đây..."
                   oninput="App.updateQuizTextInput(this.value)"
-                  onkeydown="if(event.key==='Enter' && !App.state.currentQuiz[App.state.quizIndex].is_checked) App.checkCurrentQuestion();"
+                  onkeydown="${enterHandler}"
                   class="flex-1 px-4 py-3 text-base font-medium rounded-xl border-2 transition-all focus:outline-none ${
                     !currentQ.is_checked ? 'bg-surface-container-low border-outline-variant/40 focus:border-primary focus:bg-white text-on-surface' :
                     currentQ.is_correct ? 'bg-green-50 border-green-500 text-green-800 font-bold' : 'bg-red-50 border-error text-error font-bold'
                   }"
                 />
                 ${!currentQ.is_checked ? `
-                  <button onclick="App.checkCurrentQuestion()" class="bg-primary text-on-primary px-6 py-3 rounded-xl font-bold text-sm btn-press">
-                    Kiểm tra
+                  <button onclick="App.checkCurrentQuestion()" class="bg-primary text-on-primary px-6 py-3 rounded-xl font-bold text-sm btn-press whitespace-nowrap">
+                    Kiểm tra đáp án
                   </button>
                 ` : ''}
               </div>
@@ -6231,7 +6712,7 @@ window.App = {
           ` : ''}
 
           <!-- DẠNG 3: TRẮC NGHIỆM 4 ĐÁP ÁN (multiple_choice_meaning, multiple_choice_word, multiple_choice) -->
-          ${(currentQ.type.startsWith('multiple_choice') || currentQ.type === 'multiple_choice') ? `
+          ${isMultipleChoice ? `
             <div class="grid grid-cols-1 gap-2.5">
               ${currentQ.options.map((opt, idx) => {
                 const letter = String.fromCharCode(65 + idx);
@@ -6260,28 +6741,28 @@ window.App = {
                     ${currentQ.is_checked ? 'disabled' : ''}
                     class="p-3.5 rounded-xl text-left border-2 transition-all flex items-center gap-3 ${optClass}"
                   >
-                    <span class="w-7 h-7 rounded-full flex items-center justify-center font-bold text-xs ${circleClass}">
+                    <span class="w-7 h-7 rounded-full flex items-center justify-center font-bold text-xs shrink-0 ${circleClass}">
                       ${letter}
                     </span>
-                    <span class="text-xs font-medium flex-1">${opt}</span>
-                    ${currentQ.is_checked && isCorrectOpt ? '<span class="material-symbols-outlined text-green-700">check_circle</span>' : ''}
-                    ${currentQ.is_checked && isSelected && !isCorrectOpt ? '<span class="material-symbols-outlined text-error">cancel</span>' : ''}
+                    <span class="text-xs font-medium flex-1">${escapeHtml(opt)}</span>
+                    ${currentQ.is_checked && isCorrectOpt ? '<span class="material-symbols-outlined text-green-700 shrink-0">check_circle</span>' : ''}
+                    ${currentQ.is_checked && isSelected && !isCorrectOpt ? '<span class="material-symbols-outlined text-error shrink-0">cancel</span>' : ''}
                   </button>
                 `;
               }).join('')}
             </div>
           ` : ''}
 
-          <!-- Instant Result & Explanation Card (Chi tiết như mặt sau thẻ flashcard đối với HUST) -->
+          <!-- Instant Result & Explanation Card -->
           ${currentQ.is_checked ? (
             currentQ.type === 'hust_def_to_term' ? `
               <div class="p-5 rounded-2xl border-2 ${currentQ.is_correct ? 'border-green-400 bg-green-50/90' : 'border-error/40 bg-red-50/90'} shadow-sm flex flex-col gap-3 transition-all">
                 <div class="flex items-center justify-between border-b pb-2 ${currentQ.is_correct ? 'border-green-200' : 'border-red-200'}">
                   <span class="font-black text-sm ${currentQ.is_correct ? 'text-green-800' : 'text-error'} flex items-center gap-1.5">
                     <span class="material-symbols-outlined text-xl">${currentQ.is_correct ? 'check_circle' : 'cancel'}</span>
-                    ${currentQ.is_correct ? 'CHÍNH XÁC! (+10 ĐIỂM)' : 'CHƯA CHÍNH XÁC!'}
+                    ${currentQ.is_correct ? 'CHÍNH XÁC!' : 'CHƯA CHÍNH XÁC!'}
                   </span>
-                  <button onclick="App.speakWord('${currentQ.word}')" class="px-3 py-1 rounded-full bg-primary/10 hover:bg-primary hover:text-white text-primary text-xs font-bold flex items-center gap-1.5 transition-all">
+                  <button onclick="App.speakWord('${safeWordJs}')" class="px-3 py-1 rounded-full bg-primary/10 hover:bg-primary hover:text-white text-primary text-xs font-bold flex items-center gap-1.5 transition-all">
                     <span class="material-symbols-outlined text-sm">volume_up</span> Nghe phát âm
                   </button>
                 </div>
@@ -6290,20 +6771,20 @@ window.App = {
                 <div class="bg-white/90 rounded-xl p-4 border border-outline-variant/30 flex flex-col gap-2.5 shadow-xs">
                   <div class="flex items-center gap-2">
                     <span class="text-[11px] text-outline uppercase font-bold w-24 shrink-0">Term:</span>
-                    <span class="text-xl font-black text-primary">${currentQ.word}</span>
+                    <span class="text-xl font-black text-primary">${escapeHtml(currentQ.word)}</span>
                   </div>
                   <div class="flex items-start gap-2">
                     <span class="text-[11px] text-outline uppercase font-bold w-24 shrink-0 mt-0.5">Tiếng Việt:</span>
-                    <span class="text-sm font-bold text-on-surface">${currentQ.meaning || 'Chưa cập nhật'}</span>
+                    <span class="text-sm font-bold text-on-surface">${escapeHtml(currentQ.meaning || 'Chưa cập nhật')}</span>
                   </div>
                   <div class="flex flex-col gap-1 bg-surface-container-low p-3 rounded-lg border border-outline-variant/20">
                     <span class="text-[10px] text-primary font-bold uppercase tracking-wider">Definition (EN):</span>
-                    <span class="text-xs font-medium text-on-surface leading-relaxed">${currentQ.definition_en || currentQ.question || 'Chưa cập nhật'}</span>
+                    <span class="text-xs font-medium text-on-surface leading-relaxed">${escapeHtml(currentQ.definition_en || currentQ.question || 'Chưa cập nhật')}</span>
                   </div>
                   ${(currentQ.definition_vn || currentQ.ipa) ? `
                     <div class="flex flex-col gap-0.5 px-2 text-on-surface-variant italic">
                       <span class="text-[10px] text-outline font-semibold uppercase not-italic">Definition (VN):</span>
-                      <span class="text-xs text-on-surface-variant leading-relaxed">${currentQ.definition_vn || currentQ.ipa}</span>
+                      <span class="text-xs text-on-surface-variant leading-relaxed">${escapeHtml(currentQ.definition_vn || currentQ.ipa)}</span>
                     </div>
                   ` : ''}
                 </div>
@@ -6313,22 +6794,22 @@ window.App = {
                 <div class="flex items-center justify-between mb-2">
                   <span class="font-bold text-sm ${currentQ.is_correct ? 'text-green-800' : 'text-error'} flex items-center gap-1.5">
                     <span class="material-symbols-outlined text-lg">${currentQ.is_correct ? 'check_circle' : 'error'}</span>
-                    ${currentQ.is_correct ? 'CHÍNH XÁC! (+10 ĐIỂM)' : 'CHƯA ĐÚNG!'}
+                    ${currentQ.is_correct ? 'CHÍNH XÁC!' : 'CHƯA ĐÚNG!'}
                   </span>
-                  <button onclick="App.speakWord('${currentQ.word}')" class="text-primary text-xs font-bold flex items-center gap-1 hover:underline">
+                  <button onclick="App.speakWord('${safeWordJs}')" class="text-primary text-xs font-bold flex items-center gap-1 hover:underline">
                     <span class="material-symbols-outlined text-sm">volume_up</span> Nghe lại
                   </button>
                 </div>
 
                 ${!currentQ.is_correct ? `
                   <p class="text-xs text-on-surface mb-1">
-                    <strong>Đáp án chuẩn:</strong> <span class="text-green-800 font-bold">${currentQ.correct_answer || currentQ.word}</span>
+                    <strong>Đáp án chuẩn:</strong> <span class="text-green-800 font-bold">${escapeHtml(currentQ.correct_answer || currentQ.word)}</span>
                   </p>
                 ` : ''}
 
                 ${currentQ.explanation ? `
                   <p class="text-xs text-on-surface-variant italic mt-1 bg-white/70 p-2.5 rounded-lg border border-outline-variant/20">
-                    💡 <strong>Giải thích & Ví dụ:</strong> ${currentQ.explanation}
+                    💡 <strong>Giải thích & Ví dụ:</strong> ${escapeHtml(currentQ.explanation)}
                   </p>
                 ` : ''}
               </div>
@@ -6337,28 +6818,26 @@ window.App = {
         </div>
 
         <!-- Navigation Controls -->
-        <div class="w-full flex items-center justify-between pt-2">
-          <button onclick="App.prevQuizQuestion()" ${state.quizIndex === 0 ? 'disabled' : ''} class="px-5 py-2.5 rounded-xl bg-surface-container text-on-surface font-bold text-xs disabled:opacity-30">
+        <div class="w-full flex items-center justify-between gap-3 pt-2">
+          <button onclick="App.prevQuizQuestion()" ${state.quizIndex === 0 ? 'disabled' : ''} class="px-4 sm:px-5 py-2.5 rounded-xl bg-surface-container text-on-surface font-bold text-xs disabled:opacity-30 whitespace-nowrap">
             ← Câu trước
           </button>
           
           ${currentQ.is_checked ? (
             state.quizIndex < questions.length - 1 ? `
-              <button id="quiz-next-btn" onclick="App.nextQuizQuestion()" class="bg-primary text-on-primary px-7 py-3 rounded-xl font-bold text-xs btn-press shadow-md hover-lift">
+              <button id="quiz-next-btn" onclick="App.nextQuizQuestion()" class="bg-primary text-on-primary px-6 sm:px-7 py-3 rounded-xl font-bold text-xs btn-press shadow-md hover-lift whitespace-nowrap">
                 Câu tiếp theo →
               </button>
             ` : `
-              <button id="quiz-next-btn" onclick="App.submitQuiz()" class="bg-green-600 text-white px-8 py-3 rounded-xl font-bold text-xs shadow-md btn-press flex items-center gap-1.5 hover-lift">
-                <span class="material-symbols-outlined text-base">send</span> Hoàn thành & Xem kết quả
+              <button id="quiz-next-btn" onclick="App.submitQuiz()" ${state.isSubmittingQuiz ? 'disabled' : ''} class="bg-green-600 text-white px-6 sm:px-8 py-3 rounded-xl font-bold text-xs shadow-md btn-press flex items-center gap-1.5 hover-lift disabled:opacity-50 whitespace-nowrap">
+                <span class="material-symbols-outlined text-base">send</span> ${state.isSubmittingQuiz ? 'Đang nộp bài...' : 'Hoàn thành & Xem kết quả'}
               </button>
             `
           ) : (
-            currentQ.type === 'multiple_choice' ? `
-              <span class="text-xs text-outline italic">Hãy chọn 1 đáp án để kiểm tra</span>
+            isMultipleChoice ? `
+              <span class="text-xs text-outline italic text-right">Hãy chọn 1 đáp án để kiểm tra</span>
             ` : `
-              <button onclick="App.checkCurrentQuestion()" class="bg-primary text-on-primary px-7 py-3 rounded-xl font-bold text-xs btn-press">
-                Kiểm tra đáp án
-              </button>
+              <span class="text-xs text-outline italic text-right">Nhập câu trả lời rồi nhấn Enter hoặc nút Kiểm tra</span>
             `
           )}
         </div>
@@ -6366,7 +6845,7 @@ window.App = {
     `;
   },
 
-  // 8. Quiz Result View (with Back Button)
+  // 8. Quiz Result View (with Back Button & Retry Wrong Words)
   renderQuizResultView() {
     const res = state.lastQuizResult;
     if (!res) {
@@ -6378,8 +6857,12 @@ window.App = {
       `;
     }
 
+    const isStudent = state.currentUser?.role === 'student';
+    const wrongDetails = (res.details || []).filter(d => !d.is_correct);
+    const wrongWordCount = new Set(wrongDetails.filter(d => d.word_id).map(d => Number(d.word_id))).size;
+
     return `
-      <div class="flex-1 flex flex-col items-center max-w-3xl mx-auto w-full gap-stack-lg">
+      <div class="flex-1 flex flex-col items-center max-w-3xl mx-auto w-full gap-stack-lg pb-6">
         <!-- Top Nav -->
         <div class="w-full flex items-center justify-between">
           <button onclick="App.switchTab('vocabulary')" class="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-surface-container hover:bg-surface-container-high text-on-surface font-bold text-xs transition-all hover-lift">
@@ -6388,14 +6871,16 @@ window.App = {
           </button>
         </div>
 
-        <div class="w-full text-center bg-surface-container-lowest p-8 rounded-2xl ambient-shadow border border-outline-variant/30">
+        <div class="w-full text-center bg-surface-container-lowest p-6 sm:p-8 rounded-2xl ambient-shadow border border-outline-variant/30">
           <div class="w-16 h-16 rounded-full ${res.score_percentage >= 80 ? 'bg-green-100 text-green-700' : 'bg-primary-container/20 text-primary'} mx-auto flex items-center justify-center text-3xl mb-3">
             ${res.score_percentage >= 80 ? '🎉' : '💪'}
           </div>
           <h2 class="font-display-lg text-2xl font-bold text-on-surface">
-            ${res.score_percentage >= 80 ? 'Xuất Sắc! Chúc mừng em!' : 'Hoàn thành bài kiểm tra!'}
+            ${res.score_percentage >= 80 ? `Xuất Sắc! Chúc mừng ${isStudent ? 'em' : 'bạn'}!` : 'Hoàn thành bài kiểm tra!'}
           </h2>
-          <p class="text-xs text-on-surface-variant mt-1">Kết quả đã được ghi nhận vào cơ sở dữ liệu Supabase.</p>
+          <p class="text-xs text-on-surface-variant mt-1">
+            ${state.isOfflineMode ? 'Chế độ cục bộ (Offline): kết quả chỉ lưu tạm trong phiên hiện tại do chưa kết nối được Supabase.' : 'Kết quả đã được ghi nhận vào cơ sở dữ liệu Supabase.'}
+          </p>
 
           <div class="grid grid-cols-3 gap-3 mt-6 max-w-sm mx-auto">
             <div class="p-3 rounded-xl bg-surface-container-low border border-outline-variant/30">
@@ -6412,7 +6897,12 @@ window.App = {
             </div>
           </div>
 
-          <div class="flex items-center justify-center gap-3 mt-6">
+          <div class="flex items-center justify-center gap-3 mt-6 flex-wrap">
+            ${wrongWordCount > 0 ? `
+              <button onclick="App.retryWrongQuizQuestions()" class="bg-rose-600 hover:bg-rose-700 text-white px-5 py-2.5 rounded-xl font-bold text-xs btn-press hover-lift shadow-sm flex items-center gap-1.5">
+                <span class="material-symbols-outlined text-sm">replay</span> Ôn Lại ${wrongWordCount} Từ Làm Sai
+              </button>
+            ` : ''}
             <button onclick="App.startRandomClassQuiz()" class="bg-secondary-container text-on-secondary-container px-5 py-2.5 rounded-xl font-bold text-xs hover-lift">
               Thi Ngẫu Nhiên Lại (3 Dạng)
             </button>
@@ -6422,10 +6912,10 @@ window.App = {
           </div>
         </div>
 
-        <div class="w-full bg-surface-container-lowest p-6 rounded-2xl ambient-shadow border border-outline-variant/30">
+        <div class="w-full bg-surface-container-lowest p-5 sm:p-6 rounded-2xl ambient-shadow border border-outline-variant/30">
           <h3 class="font-headline-md text-base font-bold text-on-surface mb-4">Chi tiết từng câu & Lời giải thích</h3>
           <div class="space-y-3">
-            ${res.details.map((d, i) => `
+            ${(res.details || []).map((d, i) => `
               <div class="p-4 rounded-xl border ${d.is_correct ? 'border-green-300 bg-green-50/40' : 'border-error/30 bg-error-container/10'} text-xs">
                 <div class="flex items-center justify-between mb-1.5">
                   <span class="font-bold ${d.is_correct ? 'text-green-800' : 'text-error'}">
@@ -6433,10 +6923,10 @@ window.App = {
                   </span>
                   <span class="text-outline">Câu ${i + 1}</span>
                 </div>
-                <p class="font-bold text-sm text-on-surface mb-2">${d.question}</p>
-                <p><span class="font-semibold">Bạn chọn/nhập:</span> <span class="${d.is_correct ? 'text-green-700 font-bold' : 'text-error font-bold'}">${d.user_answer}</span></p>
-                ${!d.is_correct ? `<p><span class="font-semibold text-green-800">Đáp án đúng:</span> <span class="text-green-800 font-bold">${d.correct_answer}</span></p>` : ''}
-                ${d.explanation ? `<p class="italic mt-2 text-on-surface bg-white/80 p-2.5 rounded border border-outline-variant/20">💡 <strong>Giải thích:</strong> ${d.explanation}</p>` : ''}
+                <p class="font-bold text-sm text-on-surface mb-2">${escapeHtml(d.question)}</p>
+                <p><span class="font-semibold">Bạn chọn/nhập:</span> <span class="${d.is_correct ? 'text-green-700 font-bold' : 'text-error font-bold'}">${escapeHtml(d.user_answer)}</span></p>
+                ${!d.is_correct ? `<p><span class="font-semibold text-green-800">Đáp án đúng:</span> <span class="text-green-800 font-bold">${escapeHtml(d.correct_answer)}</span></p>` : ''}
+                ${d.explanation ? `<p class="italic mt-2 text-on-surface bg-white/80 p-2.5 rounded border border-outline-variant/20">💡 <strong>Giải thích:</strong> ${escapeHtml(d.explanation)}</p>` : ''}
               </div>
             `).join('')}
           </div>
@@ -6448,17 +6938,18 @@ window.App = {
   // 9. Reports View (Comprehensive Class Overview & Individual Student Drill-Down)
   renderReportsView() {
     const isStudent = state.currentUser?.role === 'student';
-    const isAssistant = state.currentUser?.role === 'assistant_teacher';
-    const targetClassId = (isStudent || isAssistant) ? Number(state.currentUser.class_id || 1) : Number(state.selectedClassId);
-    const activeClass = state.classes.find(c => c.id === targetClassId) || state.classes[0] || { name: "Lớp học" };
+    const targetClassId = this.getEffectiveClassId();
+    const activeClass = state.classes.find(c => Number(c.id) === targetClassId) || state.classes[0] || { name: "Lớp học" };
+    const managedClasses = this.getManagedClasses(state.currentUser);
     
     // Students in this class
     const classStudents = state.usersList.filter(u => u.role === 'student' && (Number(u.class_id) === targetClassId || (Array.isArray(u.enrolled_classes) && u.enrolled_classes.map(Number).includes(targetClassId))));
     
-    // Compute student metrics
+    // Compute student metrics (no quiz duration double-counting)
     const studentMetrics = classStudents.map(st => {
       const sessions = state.testSessions.filter(s => this.isSessionOfStudent(s, st));
       const studySessions = (state.studySessions || []).filter(s => this.isSessionOfStudent(s, st));
+      const nonQuizStudySessions = studySessions.filter(s => s.activity_type !== 'quiz');
       const flashcardSessions = studySessions.filter(s => s.activity_type === 'flashcard');
       const totalTests = sessions.length;
       const avgScore = totalTests > 0 ? Math.round(sessions.reduce((acc, s) => acc + (s.score_percentage || 0), 0) / totalTests) : 0;
@@ -6466,7 +6957,7 @@ window.App = {
       const totalCorrect = sessions.reduce((acc, s) => acc + (s.correct_count || 0), 0);
       const totalQuestions = sessions.reduce((acc, s) => acc + (s.total_questions || 0), 0);
       const avgDuration = totalTests > 0 ? Math.round(sessions.reduce((acc, s) => acc + (s.duration_seconds || 0), 0) / totalTests) : 0;
-      const totalStudySecs = studySessions.reduce((acc, s) => acc + (s.duration_seconds || 0), 0) + sessions.reduce((acc, s) => acc + (s.duration_seconds || 0), 0);
+      const totalStudySecs = nonQuizStudySessions.reduce((acc, s) => acc + (s.duration_seconds || 0), 0) + sessions.reduce((acc, s) => acc + (s.duration_seconds || 0), 0);
 
       let evalLabel = "Chưa bắt đầu học";
       let evalClass = "bg-surface-container text-outline border-outline-variant/30";
@@ -6484,7 +6975,7 @@ window.App = {
           evalLabel = "Cần cố gắng (<6.5)";
           evalClass = "bg-red-100 text-red-900 border-red-300 font-bold";
         }
-      } else if (studySessions.length > 0) {
+      } else if (nonQuizStudySessions.length > 0) {
         evalLabel = `Đang luyện từ (${flashcardSessions.length} lượt)`;
         evalClass = "bg-purple-100 text-purple-900 border-purple-300 font-bold";
       }
@@ -6519,24 +7010,25 @@ window.App = {
       
       // Fallback if not found in current class list
       if (!selectedMetric) {
-        const foundUser = state.usersList.find(u => u.id === effectiveSelectedStudentId);
+        const foundUser = state.usersList.find(u => u.id === effectiveSelectedStudentId) || (isStudent ? state.currentUser : null);
         if (foundUser) {
           const userTests = state.testSessions.filter(s => this.isSessionOfStudent(s, foundUser));
           const userStudy = (state.studySessions || []).filter(s => this.isSessionOfStudent(s, foundUser));
+          const nonQuizUserStudy = userStudy.filter(s => s.activity_type !== 'quiz');
           selectedMetric = {
             student: foundUser,
             sessions: userTests,
             studySessions: userStudy,
             flashcardSessions: userStudy.filter(s => s.activity_type === 'flashcard'),
-            totalStudySecs: userStudy.reduce((acc, s) => acc + (s.duration_seconds || 0), 0) + userTests.reduce((acc, s) => acc + (s.duration_seconds || 0), 0),
+            totalStudySecs: nonQuizUserStudy.reduce((acc, s) => acc + (s.duration_seconds || 0), 0) + userTests.reduce((acc, s) => acc + (s.duration_seconds || 0), 0),
             totalTests: userTests.length,
             avgScore: userTests.length > 0 ? Math.round(userTests.reduce((acc, s) => acc + (s.score_percentage || 0), 0) / userTests.length) : 0,
             maxScore: userTests.length > 0 ? Math.max(...userTests.map(s => s.score_percentage || 0)) : 0,
             totalCorrect: userTests.reduce((acc, s) => acc + (s.correct_count || 0), 0),
             totalQuestions: userTests.reduce((acc, s) => acc + (s.total_questions || 0), 0),
             avgDuration: userTests.length > 0 ? Math.round(userTests.reduce((acc, s) => acc + (s.duration_seconds || 0), 0) / userTests.length) : 0,
-            evalLabel: userTests.length > 0 ? "Đã có kết quả thi" : userStudy.length > 0 ? "Đang luyện flashcard" : "Chưa bắt đầu học",
-            evalClass: userTests.length > 0 ? "bg-blue-100 text-blue-900 border-blue-300 font-bold" : userStudy.length > 0 ? "bg-purple-100 text-purple-900 border-purple-300 font-bold" : "bg-surface-container text-outline"
+            evalLabel: userTests.length > 0 ? "Đã có kết quả thi" : nonQuizUserStudy.length > 0 ? "Đang luyện flashcard" : "Chưa bắt đầu học",
+            evalClass: userTests.length > 0 ? "bg-blue-100 text-blue-900 border-blue-300 font-bold" : nonQuizUserStudy.length > 0 ? "bg-purple-100 text-purple-900 border-purple-300 font-bold" : "bg-surface-container text-outline"
           };
         }
       }
@@ -6554,6 +7046,17 @@ window.App = {
 
       const st = selectedMetric.student;
       const sList = selectedMetric.sessions;
+      const accuracyPct = selectedMetric.totalQuestions > 0
+        ? Math.round((selectedMetric.totalCorrect / selectedMetric.totalQuestions) * 100)
+        : null;
+      const lessonSessions = sList.filter(s => s.session_type === 'lesson_based' || (s.test_scope?.lesson_id && !s.test_scope?.is_random));
+      const randomSessions = sList.filter(s => !(s.session_type === 'lesson_based' || (s.test_scope?.lesson_id && !s.test_scope?.is_random)));
+      const lessonAvg = lessonSessions.length > 0
+        ? Math.round(lessonSessions.reduce((acc, s) => acc + (s.score_percentage || 0), 0) / lessonSessions.length)
+        : null;
+      const randomAvg = randomSessions.length > 0
+        ? Math.round(randomSessions.reduce((acc, s) => acc + (s.score_percentage || 0), 0) / randomSessions.length)
+        : null;
 
       return `
         <div class="flex-1 flex flex-col gap-stack-lg max-w-container-max mx-auto w-full">
@@ -6564,12 +7067,12 @@ window.App = {
               ${!isStudent ? `
                 <button onclick="App.selectReportStudent(null)" class="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-surface-container hover:bg-surface-container-high text-on-surface font-bold text-xs transition-all hover-lift">
                   <span class="material-symbols-outlined text-base">arrow_back</span>
-                  <span>← Danh sách cả lớp</span>
+                  <span>Danh sách cả lớp</span>
                 </button>
               ` : ''}
               <div>
                 <span class="text-xs font-bold text-primary uppercase tracking-wider">Hồ Sơ Năng Lực Học Sinh</span>
-                <h2 class="font-display-lg text-headline-lg md:text-display-lg text-on-surface">${st.full_name}</h2>
+                <h2 class="font-display-lg text-headline-lg md:text-display-lg text-on-surface">${escapeHtml(st.full_name)}</h2>
               </div>
             </div>
 
@@ -6577,18 +7080,18 @@ window.App = {
               ${!isStudent ? `
                 <select 
                   onchange="App.selectReportStudent(this.value || null)"
-                  class="py-2.5 px-3 bg-surface-container-low border border-outline-variant/40 rounded-xl text-xs font-bold text-primary focus:outline-none"
+                  class="py-2.5 pl-3 pr-8 bg-surface-container-low border border-outline-variant/40 rounded-xl text-xs font-bold text-primary focus:outline-none"
                 >
                   <option value="">-- Chuyển sang học sinh khác --</option>
                   ${classStudents.map(cs => `
-                    <option value="${cs.id}" ${cs.id === effectiveSelectedStudentId ? 'selected' : ''}>
-                      ${cs.full_name} (@${cs.username})
+                    <option value="${escapeHtml(cs.id)}" ${cs.id === effectiveSelectedStudentId ? 'selected' : ''}>
+                      ${escapeHtml(cs.full_name)} (@${escapeHtml(cs.username)})
                     </option>
                   `).join('')}
                 </select>
               ` : ''}
               
-              <button onclick="App.exportCurrentStudentExcel('${st.id}')" class="bg-surface-container text-on-surface hover:bg-surface-container-high px-4 py-2.5 rounded-xl font-bold text-xs border border-outline-variant/40 flex items-center gap-1.5 transition-colors">
+              <button onclick="App.exportCurrentStudentExcel('${escapeJsString(st.id)}')" class="bg-surface-container text-on-surface hover:bg-surface-container-high px-4 py-2.5 rounded-xl font-bold text-xs border border-outline-variant/40 flex items-center gap-1.5 transition-colors">
                 <span class="material-symbols-outlined text-sm">download</span> Xuất Báo Cáo Excel
               </button>
             </div>
@@ -6597,23 +7100,23 @@ window.App = {
           <!-- Student Profile & KPI Summary -->
           <div class="bg-surface-container-lowest p-6 md:p-8 rounded-2xl ambient-shadow border border-outline-variant/30 flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
             <div class="flex items-center gap-4">
-              <div class="w-16 h-16 rounded-2xl bg-gradient-to-br from-primary to-primary-container text-on-primary flex items-center justify-center text-2xl font-bold shadow-md">
-                ${st.full_name.charAt(0)}
+              <div class="w-16 h-16 rounded-2xl bg-gradient-to-br from-primary to-primary-container text-on-primary flex items-center justify-center text-2xl font-bold shadow-md shrink-0">
+                ${escapeHtml((st.full_name || 'U').charAt(0))}
               </div>
               <div>
-                <div class="flex items-center gap-2">
-                  <h3 class="font-headline-md text-lg font-bold text-on-surface">${st.full_name}</h3>
+                <div class="flex items-center gap-2 flex-wrap">
+                  <h3 class="font-headline-md text-lg font-bold text-on-surface">${escapeHtml(st.full_name)}</h3>
                   <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${selectedMetric.evalClass}">
-                    ${selectedMetric.evalLabel}
+                    ${escapeHtml(selectedMetric.evalLabel)}
                   </span>
                 </div>
-                <p class="text-xs text-outline font-mono mt-0.5">Username: <strong>@${st.username}</strong> • Lớp: <strong>${activeClass.name}</strong></p>
-                <div class="flex items-center gap-3 text-xs text-on-surface-variant mt-2">
+                <p class="text-xs text-outline font-mono mt-0.5">Username: <strong>@${escapeHtml(st.username)}</strong> • Lớp: <strong>${escapeHtml(activeClass.name)}</strong></p>
+                <div class="flex items-center gap-3 text-xs text-on-surface-variant mt-2 flex-wrap">
                   <span class="flex items-center gap-1 text-amber-600 font-bold bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
                     <span class="material-symbols-outlined text-sm text-amber-500">local_fire_department</span> Chuỗi ${this.getStudentRealtimeStreak(st)} ngày
                   </span>
                   <span>•</span>
-                  <span>Mục tiêu: <strong class="text-primary">9.0+ Điểm</strong></span>
+                  <span>Tổng thời gian học: <strong class="text-primary">${Math.round(selectedMetric.totalStudySecs / 60)} phút</strong></span>
                 </div>
               </div>
             </div>
@@ -6642,45 +7145,45 @@ window.App = {
             </div>
           </div>
 
-          <!-- Format Competency Analysis -->
+          <!-- Real Computed Performance Breakdown -->
           <div class="grid grid-cols-1 md:grid-cols-3 gap-gutter">
             <div class="bg-surface-container-lowest p-5 rounded-2xl ambient-shadow border border-outline-variant/30">
               <div class="flex items-center justify-between mb-2">
                 <span class="font-bold text-xs text-on-surface flex items-center gap-1.5">
-                  <span class="w-3 h-3 rounded-full bg-blue-500"></span> Điền Từ Tiếng Anh (type_en)
+                  <span class="w-3 h-3 rounded-full bg-blue-500"></span> Tỷ Lệ Trả Lời Đúng
                 </span>
-                <span class="font-bold text-xs text-primary">${selectedMetric.totalTests > 0 ? Math.min(100, selectedMetric.avgScore + 2) + '%' : 'Chờ thi'}</span>
+                <span class="font-bold text-xs text-primary">${accuracyPct !== null ? accuracyPct + '%' : 'Chờ thi'}</span>
               </div>
               <div class="w-full bg-surface-container-high h-2 rounded-full overflow-hidden mb-2">
-                <div class="bg-primary h-full rounded-full" style="width: ${selectedMetric.totalTests > 0 ? Math.min(100, selectedMetric.avgScore + 2) : 0}%;"></div>
+                <div class="bg-primary h-full rounded-full" style="width: ${accuracyPct ?? 0}%;"></div>
               </div>
-              <p class="text-[11px] text-outline">Kỹ năng chính tả & nhớ từ vựng tiếng Anh trực tiếp.</p>
+              <p class="text-[11px] text-outline">${selectedMetric.totalQuestions > 0 ? `Đúng ${selectedMetric.totalCorrect} / ${selectedMetric.totalQuestions} câu đã thi.` : 'Chưa có dữ liệu câu hỏi đã thi.'}</p>
             </div>
 
             <div class="bg-surface-container-lowest p-5 rounded-2xl ambient-shadow border border-outline-variant/30">
               <div class="flex items-center justify-between mb-2">
                 <span class="font-bold text-xs text-on-surface flex items-center gap-1.5">
-                  <span class="w-3 h-3 rounded-full bg-purple-500"></span> Điền Nghĩa Tiếng Việt (type_vi)
+                  <span class="w-3 h-3 rounded-full bg-purple-500"></span> Thi Theo Bài Học (Unit)
                 </span>
-                <span class="font-bold text-xs text-purple-700">${selectedMetric.totalTests > 0 ? Math.min(100, selectedMetric.avgScore + 5) + '%' : 'Chờ thi'}</span>
+                <span class="font-bold text-xs text-purple-700">${lessonAvg !== null ? lessonAvg + '%' : 'Chờ thi'}</span>
               </div>
               <div class="w-full bg-surface-container-high h-2 rounded-full overflow-hidden mb-2">
-                <div class="bg-purple-600 h-full rounded-full" style="width: ${selectedMetric.totalTests > 0 ? Math.min(100, selectedMetric.avgScore + 5) : 0}%;"></div>
+                <div class="bg-purple-600 h-full rounded-full" style="width: ${lessonAvg ?? 0}%;"></div>
               </div>
-              <p class="text-[11px] text-outline">Kỹ năng hiểu nghĩa và ngữ cảnh dịch thuật.</p>
+              <p class="text-[11px] text-outline">${lessonSessions.length > 0 ? `Điểm trung bình qua ${lessonSessions.length} bài kiểm tra theo Unit.` : 'Chưa có bài kiểm tra theo Unit.'}</p>
             </div>
 
             <div class="bg-surface-container-lowest p-5 rounded-2xl ambient-shadow border border-outline-variant/30">
               <div class="flex items-center justify-between mb-2">
                 <span class="font-bold text-xs text-on-surface flex items-center gap-1.5">
-                  <span class="w-3 h-3 rounded-full bg-green-500"></span> Trắc Nghiệm & Ngữ Pháp
+                  <span class="w-3 h-3 rounded-full bg-green-500"></span> Thi Tổng Hợp / Ngẫu Nhiên
                 </span>
-                <span class="font-bold text-xs text-green-700">${selectedMetric.totalTests > 0 ? Math.max(0, selectedMetric.avgScore - 3) + '%' : 'Chờ thi'}</span>
+                <span class="font-bold text-xs text-green-700">${randomAvg !== null ? randomAvg + '%' : 'Chờ thi'}</span>
               </div>
               <div class="w-full bg-surface-container-high h-2 rounded-full overflow-hidden mb-2">
-                <div class="bg-green-600 h-full rounded-full" style="width: ${selectedMetric.totalTests > 0 ? Math.max(0, selectedMetric.avgScore - 3) : 0}%;"></div>
+                <div class="bg-green-600 h-full rounded-full" style="width: ${randomAvg ?? 0}%;"></div>
               </div>
-              <p class="text-[11px] text-outline">Phản xạ chọn đáp án và ghi nhớ kiến thức vững vàng.</p>
+              <p class="text-[11px] text-outline">${randomSessions.length > 0 ? `Điểm trung bình qua ${randomSessions.length} bài thi ngẫu nhiên/tổng hợp.` : 'Chưa có bài kiểm tra tổng hợp.'}</p>
             </div>
           </div>
 
@@ -6689,7 +7192,7 @@ window.App = {
             <div class="p-5 border-b border-outline-variant/30 flex items-center justify-between">
               <div>
                 <h3 class="font-headline-md text-base font-bold text-on-surface">Lịch Sử Làm Bài Kiểm Tra (${sList.length} phiên thi)</h3>
-                <p class="text-xs text-on-surface-variant">Bấm "Xem lại bài thi" để kiểm tra các câu đúng, câu sai và lời giải chi tiết của Host Quang Sơn.</p>
+                <p class="text-xs text-on-surface-variant">Bấm "Xem lại bài thi" để kiểm tra các câu đúng, câu sai và lời giải chi tiết.</p>
               </div>
             </div>
 
@@ -6714,12 +7217,12 @@ window.App = {
                       <td class="p-4">
                         <span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold ${s.session_type === 'lesson_based' || (s.test_scope?.lesson_id && !s.test_scope?.is_random) ? 'bg-primary/10 text-primary border border-primary/20' : 'bg-secondary/10 text-secondary border border-secondary/20'}">
                           <span class="material-symbols-outlined text-xs">${s.session_type === 'lesson_based' || (s.test_scope?.lesson_id && !s.test_scope?.is_random) ? 'menu_book' : 'shuffle'}</span>
-                          ${this.formatSessionCode(s)}
+                          ${escapeHtml(this.formatSessionCode(s))}
                         </span>
                       </td>
                       <td class="p-4 text-on-surface font-medium">
                         ${s.session_type === 'lesson_based' || (s.test_scope?.lesson_id && !s.test_scope?.is_random) 
-                          ? `<span class="text-primary font-bold">Theo bài học: ${this.formatSessionCode(s)}</span>` 
+                          ? `<span class="text-primary font-bold">Theo bài học: ${escapeHtml(this.formatSessionCode(s))}</span>` 
                           : `<span class="text-secondary font-bold">Kiểm tra ngẫu nhiên (${s.total_questions} từ)</span>`}
                       </td>
                       <td class="p-4">
@@ -6771,7 +7274,7 @@ window.App = {
     const targetPercentage = activeTestedStudents.length > 0 ? Math.round((targetAchievedCount / activeTestedStudents.length) * 100) : 0;
 
     return `
-      <div class="flex-1 flex flex-col gap-stack-lg max-w-container-max mx-auto w-full">
+      <div class="flex-1 min-w-0 max-w-full flex flex-col gap-stack-lg max-w-container-max mx-auto w-full">
         <!-- Header -->
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
@@ -6779,21 +7282,21 @@ window.App = {
               <span class="material-symbols-outlined text-base">analytics</span>
               <span>BÁO CÁO TIẾN ĐỘ & NĂNG LỰC HỌC TẬP</span>
             </div>
-            <h2 class="font-display-lg text-headline-lg md:text-display-lg text-on-surface">Báo Cáo Học Sinh - ${activeClass.name}</h2>
+            <h2 class="font-display-lg text-headline-lg md:text-display-lg text-on-surface">Báo Cáo Học Sinh - ${escapeHtml(activeClass.name)}</h2>
             <p class="font-body-md text-sm text-on-surface-variant">Theo dõi kết quả học tập và xem báo cáo chi tiết của từng học sinh.</p>
           </div>
 
           <div class="flex items-center gap-3 flex-wrap">
-            ${!isStudent && !isAssistant ? `
+            ${!isStudent && managedClasses.length > 1 ? `
               <select 
                 onchange="App.selectClass(this.value)"
-                class="py-2.5 px-3.5 bg-surface-container-low border border-outline-variant/40 rounded-xl text-xs font-bold text-primary focus:outline-none"
+                class="py-2.5 pl-3.5 pr-8 bg-surface-container-low border border-outline-variant/40 rounded-xl text-xs font-bold text-primary focus:outline-none"
               >
-                ${state.classes.map(c => `<option value="${c.id}" ${c.id === state.selectedClassId ? 'selected' : ''}>Lớp: ${c.name}</option>`).join('')}
+                ${managedClasses.map(c => `<option value="${c.id}" ${Number(c.id) === targetClassId ? 'selected' : ''}>Lớp: ${escapeHtml(c.name)}</option>`).join('')}
               </select>
             ` : ''}
 
-            <button onclick="App.ExcelService.exportTestResults(state.testSessions)" class="bg-surface-container text-on-surface px-4 py-2.5 rounded-xl font-bold text-xs border border-outline-variant/40 flex items-center gap-1.5 hover:bg-surface-container-high">
+            <button onclick="App.exportClassTestResults(${targetClassId})" class="bg-surface-container text-on-surface px-4 py-2.5 rounded-xl font-bold text-xs border border-outline-variant/40 flex items-center gap-1.5 hover:bg-surface-container-high">
               <span class="material-symbols-outlined text-sm">download</span> Xuất Báo Cáo Lớp
             </button>
           </div>
@@ -6831,7 +7334,7 @@ window.App = {
               <span class="bg-green-100 text-green-800 font-label-sm px-2.5 py-0.5 rounded-full text-xs font-bold">Dẫn đầu</span>
             </div>
             <h3 class="font-label-md text-xs text-on-surface-variant uppercase tracking-wider">Học Sinh Dẫn Đầu</h3>
-            <p class="font-display-lg text-base font-bold text-on-surface mt-1 truncate">${topStudent ? topStudent.student.full_name : 'Chưa có'}</p>
+            <p class="font-display-lg text-base font-bold text-on-surface mt-1 truncate">${topStudent ? escapeHtml(topStudent.student.full_name) : 'Chưa có'}</p>
           </div>
 
           <div class="bg-surface-container-lowest p-6 rounded-2xl ambient-shadow border border-outline-variant/30 hover-lift">
@@ -6851,7 +7354,7 @@ window.App = {
           <div class="p-5 border-b border-outline-variant/30 flex items-center justify-between">
             <div>
               <h3 class="font-headline-md text-base font-bold text-on-surface">Bảng Đánh Giá Năng Lực Từng Học Sinh (${studentMetrics.length} học sinh)</h3>
-              <p class="text-xs text-on-surface-variant">Bấm nút "Xem chi tiết" ở mỗi dòng để xem lịch sử làm bài và năng lực từng dạng bài của học sinh đó.</p>
+              <p class="text-xs text-on-surface-variant">Bấm nút "Xem chi tiết" ở mỗi dòng để xem lịch sử làm bài và kết quả từng phiên thi của học sinh đó.</p>
             </div>
           </div>
 
@@ -6875,23 +7378,23 @@ window.App = {
                   <tr class="hover:bg-surface-container-low/50 transition-colors">
                     <td class="p-4 text-center font-bold text-outline">${idx + 1}</td>
                     <td class="p-4 font-bold text-on-surface flex items-center gap-2.5">
-                      <div class="w-7 h-7 rounded-full bg-green-100 text-green-900 flex items-center justify-center text-xs font-bold">
-                        ${m.student.full_name.charAt(0)}
+                      <div class="w-7 h-7 rounded-full bg-green-100 text-green-900 flex items-center justify-center text-xs font-bold shrink-0">
+                        ${escapeHtml((m.student.full_name || 'U').charAt(0))}
                       </div>
-                      <span>${m.student.full_name}</span>
+                      <span>${escapeHtml(m.student.full_name)}</span>
                     </td>
-                    <td class="p-4 font-mono font-bold text-primary">@${m.student.username}</td>
+                    <td class="p-4 font-mono font-bold text-primary">@${escapeHtml(m.student.username)}</td>
                     <td class="p-4 text-center font-semibold">${m.totalTests} bài</td>
                     <td class="p-4 text-center font-bold text-primary text-sm">${m.totalTests > 0 ? m.avgScore + '%' : '--'}</td>
                     <td class="p-4 text-center font-bold text-green-700">${m.totalTests > 0 ? m.maxScore + '%' : '--'}</td>
                     <td class="p-4 text-center font-bold text-amber-600">🔥 ${this.getStudentRealtimeStreak(m.student)} ngày</td>
                     <td class="p-4 text-center">
                       <span class="px-2.5 py-1 rounded-full font-bold text-[11px] border ${m.evalClass}">
-                        ${m.evalLabel}
+                        ${escapeHtml(m.evalLabel)}
                       </span>
                     </td>
                     <td class="p-4 text-center">
-                      <button onclick="App.selectReportStudent('${m.student.id}')" class="bg-primary text-on-primary hover:bg-primary-container px-3 py-1.5 rounded-lg font-bold text-[11px] btn-press flex items-center gap-1 mx-auto transition-colors shadow-sm">
+                      <button onclick="App.selectReportStudent('${escapeJsString(m.student.id)}')" class="bg-primary text-on-primary hover:bg-primary-container px-3 py-1.5 rounded-lg font-bold text-[11px] btn-press flex items-center gap-1 mx-auto transition-colors shadow-sm">
                         <span class="material-symbols-outlined text-sm">visibility</span> Xem Chi Tiết
                       </button>
                     </td>
@@ -6913,23 +7416,24 @@ window.App = {
 
   // 10. AI Tutor Chat View (with Pedagogic Prompt & Rich Formatting)
   renderTutorView() {
+    const isAiOffline = state.isOfflineMode && !CONFIG.GEMINI.API_KEY;
     return `
       <div class="flex-1 flex flex-col max-w-3xl mx-auto w-full h-[650px] bg-surface-container-lowest rounded-2xl ambient-shadow border border-outline-variant/30 overflow-hidden">
         <!-- Top Chat Header with Back Button -->
-        <div class="p-4 bg-primary text-on-primary flex items-center justify-between shadow-sm">
-          <div class="flex items-center gap-3">
-            <button onclick="App.safeGoBack('dashboard')" class="w-8 h-8 rounded-xl bg-white/20 hover:bg-white/30 flex items-center justify-center text-white transition-colors" title="Về Menu">
+        <div class="p-4 bg-primary text-on-primary flex items-center justify-between gap-2 shadow-sm">
+          <div class="flex items-center gap-3 min-w-0">
+            <button onclick="App.safeGoBack('dashboard')" class="w-8 h-8 rounded-xl bg-white/20 hover:bg-white/30 flex items-center justify-center text-white transition-colors shrink-0" title="Về Menu">
               <span class="material-symbols-outlined text-lg">arrow_back</span>
             </button>
-            <div class="w-9 h-9 rounded-full bg-white/20 flex items-center justify-center font-bold">
+            <div class="w-9 h-9 rounded-full bg-white/20 flex items-center justify-center font-bold shrink-0">
               <span class="material-symbols-outlined">psychology</span>
             </div>
-            <div>
-              <h3 class="font-headline-md text-sm font-bold">Trợ Lý AI - Quang Sơn (Host)</h3>
-              <p class="text-[11px] text-white/80">Hỗ trợ học tập Tiếng Anh (Gemini API)</p>
+            <div class="min-w-0">
+              <h3 class="font-headline-md text-sm font-bold truncate">Trợ Lý AI - Quang Sơn (Host)</h3>
+              <p class="text-[11px] text-white/80 truncate">Hỗ trợ học tập Tiếng Anh (Gemini API)</p>
             </div>
           </div>
-          <span class="px-2.5 py-0.5 bg-green-500 text-white rounded-full text-[10px] font-bold">Online</span>
+          <span class="px-2.5 py-0.5 ${isAiOffline ? 'bg-amber-500' : 'bg-green-500'} text-white rounded-full text-[10px] font-bold whitespace-nowrap shrink-0">${isAiOffline ? 'Offline / Chưa có API Key' : 'Sẵn sàng'}</span>
         </div>
 
         <!-- Chat Messages Container -->
@@ -6937,7 +7441,7 @@ window.App = {
           ${state.chatMessages.map(m => `
             <div class="flex gap-2.5 ${m.sender === 'user' ? 'justify-end' : 'justify-start'}">
               ${m.sender === 'bot' ? `<div class="w-7 h-7 rounded-full bg-primary text-on-primary flex items-center justify-center text-xs font-bold shrink-0">QS</div>` : ''}
-              <div class="max-w-md p-4 rounded-2xl text-xs leading-relaxed ${
+              <div class="max-w-md p-4 rounded-2xl text-xs leading-relaxed break-words ${
                 m.sender === 'user' 
                   ? 'bg-primary text-on-primary rounded-tr-none' 
                   : 'bg-surface-container-lowest text-on-surface rounded-tl-none border border-outline-variant/30 shadow-sm'
@@ -6964,17 +7468,19 @@ window.App = {
           <input 
             type="text" 
             id="tutor-chat-input"
+            aria-label="Nhập câu hỏi cho gia sư AI"
             ${state.isTutorTyping ? 'disabled' : ''}
             placeholder="Đặt câu hỏi về từ vựng, ngữ pháp hoặc các bài tập tiếng Anh..." 
-            class="flex-1 px-4 py-2.5 bg-surface-container-low border border-outline-variant/40 rounded-xl text-xs focus:outline-none focus:border-primary disabled:opacity-50"
+            class="flex-1 min-w-0 px-4 py-2.5 bg-surface-container-low border border-outline-variant/40 rounded-xl text-xs focus:outline-none focus:border-primary disabled:opacity-50"
           />
           <button 
             type="submit" 
             ${state.isTutorTyping ? 'disabled' : ''}
-            class="bg-primary text-on-primary px-5 py-2.5 rounded-xl font-bold text-xs btn-press disabled:opacity-50 flex items-center gap-1"
+            class="bg-primary text-on-primary px-5 py-2.5 rounded-xl font-bold text-xs btn-press disabled:opacity-50 flex items-center gap-1 shrink-0"
           >
             <span class="material-symbols-outlined text-sm">send</span> Gửi
           </button>
+        </form>
       </div>
     `;
   },
@@ -7319,7 +7825,7 @@ window.App = {
     const headerHtml = `
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-2 border-b border-outline-variant/30">
         <div class="flex items-center gap-3">
-          <button onclick="App.openClassDetail(state.selectedClassId || 11)" class="p-2.5 rounded-xl bg-surface-container hover:bg-surface-container-high text-primary font-bold text-xs transition-colors shrink-0" title="Về chi tiết lớp">
+          <button onclick="App.openClassDetail(App.state.selectedClassId || 11)" class="p-2.5 rounded-xl bg-surface-container hover:bg-surface-container-high text-primary font-bold text-xs transition-colors shrink-0" title="Về chi tiết lớp">
             <span class="material-symbols-outlined text-lg">arrow_back</span>
           </button>
           <div>
@@ -7327,10 +7833,10 @@ window.App = {
               <span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-primary-container text-primary font-bold text-xs">
                 <span class="material-symbols-outlined text-xs">school</span> THUẬT NGỮ CHUYÊN NGÀNH
               </span>
-              <span class="text-xs text-outline font-mono">${targetClass.name}</span>
+              <span class="text-xs text-outline font-mono">${escapeHtml(targetClass.name)}</span>
             </div>
             <h2 class="font-display-lg text-lg sm:text-2xl font-black text-on-surface mt-0.5">
-              ${targetClass.name} • Thuật Ngữ & Định Nghĩa
+              ${escapeHtml(targetClass.name)} • Thuật Ngữ & Định Nghĩa
             </h2>
           </div>
         </div>
@@ -7347,6 +7853,8 @@ window.App = {
         </div>
       </div>
     `;
+
+    const isStudent = state.currentUser?.role === 'student';
 
     // MODE 1: MENU
     if (mode === 'MENU') {
@@ -7365,16 +7873,18 @@ window.App = {
                   Lớp chưa có Thuật ngữ & Định nghĩa nào
                 </h3>
                 <p class="text-xs sm:text-sm text-outline mb-6 leading-relaxed">
-                  Lớp học này hiện chưa có thuật ngữ nào. Bạn có thể tự tạo các Bài học / Unit và tự nhập Thuật ngữ kèm Definition tiếng Anh để bắt đầu học flashcard 3D và làm bài tập gõ tay.
+                  Lớp học này hiện chưa có thuật ngữ nào.${!isStudent ? ' Bạn có thể tự tạo các Bài học / Unit và tự nhập Thuật ngữ kèm Definition tiếng Anh để bắt đầu học flashcard 3D và làm bài tập gõ tay.' : ''}
                 </p>
-                <div class="flex flex-wrap items-center justify-center gap-3">
-                  <button onclick="App.openCreateLessonModal(${targetClass.id})" class="px-5 py-2.5 rounded-xl bg-surface-container hover:bg-surface-container-high text-on-surface font-bold text-xs flex items-center gap-2 transition-colors">
-                    <span class="material-symbols-outlined text-base text-primary">add</span> + Thêm Bài Học / Unit
-                  </button>
-                  <button onclick="App.openCreateVocabularyModal(null, ${targetClass.id})" class="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-black font-black text-xs flex items-center gap-2 shadow-md btn-press">
-                    <span class="material-symbols-outlined text-base">add_circle</span> + Thêm Thuật Ngữ Mới
-                  </button>
-                </div>
+                ${!isStudent ? `
+                  <div class="flex flex-wrap items-center justify-center gap-3">
+                    <button onclick="App.openCreateLessonModal(${targetClass.id})" class="px-5 py-2.5 rounded-xl bg-surface-container hover:bg-surface-container-high text-on-surface font-bold text-xs flex items-center gap-2 transition-colors">
+                      <span class="material-symbols-outlined text-base text-primary">add</span> + Thêm Bài Học / Unit
+                    </button>
+                    <button onclick="App.openCreateVocabularyModal(null, ${targetClass.id})" class="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-black font-black text-xs flex items-center gap-2 shadow-md btn-press">
+                      <span class="material-symbols-outlined text-base">add_circle</span> + Thêm Thuật Ngữ Mới
+                    </button>
+                  </div>
+                ` : ''}
               </div>
             </div>
           </div>
@@ -7625,20 +8135,20 @@ window.App = {
                   <span class="px-3 py-1 rounded-full bg-emerald-500/20 text-emerald-500 font-black text-xs uppercase tracking-wider">
                     Technical Term (Thuật ngữ)
                   </span>
-                  <button onclick="event.stopPropagation(); App.audioService.speak('${currentItem.term}')" class="p-2 rounded-xl bg-surface-container hover:bg-surface-container-high text-primary transition-colors" title="Phát âm tiếng Anh">
+                  <button onclick="event.stopPropagation(); App.audioService.speak('${escapeJsString(currentItem.term)}')" class="p-2 rounded-xl bg-surface-container hover:bg-surface-container-high text-primary transition-colors" title="Phát âm tiếng Anh">
                     <span class="material-symbols-outlined text-base">volume_up</span>
                   </button>
                 </div>
 
                 <div class="my-auto text-center px-4 space-y-3">
                   <h3 class="font-display-lg text-2xl sm:text-3xl font-black text-amber-500 tracking-wide">
-                    ${currentItem.term}
+                    ${escapeHtml(currentItem.term)}
                   </h3>
                   ${currentItem.phonetics ? `
-                    <div class="font-mono text-sm text-outline tracking-wider">[ ${currentItem.phonetics} ]</div>
+                    <div class="font-mono text-sm text-outline tracking-wider">[ ${escapeHtml(currentItem.phonetics)} ]</div>
                   ` : ''}
                   <p class="text-sm sm:text-base font-bold text-on-surface max-w-lg mx-auto">
-                    ${currentItem.vi || currentItem.meaning}
+                    ${escapeHtml(currentItem.vi || currentItem.meaning)}
                   </p>
                 </div>
 
@@ -7743,19 +8253,19 @@ window.App = {
                       <span class="material-symbols-outlined">${currentAns?.isCorrect ? 'check_circle' : 'cancel'}</span>
                       <span>${currentAns?.isCorrect ? 'CHÍNH XÁC! (+1 ĐIỂM)' : 'CHƯA CHÍNH XÁC!'}</span>
                     </div>
-                    <button onclick="App.audioService.speak('${currentItem.term}')" class="p-1.5 rounded-lg bg-surface-container hover:bg-surface-container-high text-primary flex items-center gap-1 text-xs font-bold" title="Nghe phát âm">
+                    <button onclick="App.audioService.speak('${escapeJsString(currentItem.term)}')" class="p-1.5 rounded-lg bg-surface-container hover:bg-surface-container-high text-primary flex items-center gap-1 text-xs font-bold" title="Nghe phát âm">
                       <span class="material-symbols-outlined text-base">volume_up</span> Nghe
                     </button>
                   </div>
 
                   ${!currentAns?.isCorrect ? `
-                    <p class="text-xs">Bạn đã nhập: <strong class="line-through">${currentAns?.userAnswer || '(để trống)'}</strong></p>
+                    <p class="text-xs">Bạn đã nhập: <strong class="line-through">${escapeHtml(currentAns?.userAnswer || '(để trống)')}</strong></p>
                   ` : ''}
 
                   <div class="pt-2 border-t border-current/20 flex flex-wrap items-center gap-3 text-xs">
-                    <span>Thuật ngữ chuẩn: <strong class="text-base text-amber-500 underline">${currentItem.term}</strong></span>
-                    ${currentItem.phonetics ? `<span class="font-mono text-outline">[${currentItem.phonetics}]</span>` : ''}
-                    <span>• Nghĩa tiếng Việt: <strong>${currentItem.vi || currentItem.meaning}</strong></span>
+                    <span>Thuật ngữ chuẩn: <strong class="text-base text-amber-500 underline">${escapeHtml(currentItem.term)}</strong></span>
+                    ${currentItem.phonetics ? `<span class="font-mono text-outline">[${escapeHtml(currentItem.phonetics)}]</span>` : ''}
+                    <span>• Nghĩa tiếng Việt: <strong>${escapeHtml(currentItem.vi || currentItem.meaning)}</strong></span>
                   </div>
                 </div>
               ` : ''}
@@ -7855,8 +8365,19 @@ window.App = {
   // 11. Settings View
   renderSettingsView() {
     const user = state.currentUser;
+    const roleLabel = (user.role === 'host' || user.role === 'teacher')
+      ? 'Quản trị viên (Host)'
+      : user.role === 'assistant_teacher'
+        ? 'Trợ giảng / Giáo viên phụ'
+        : 'Học sinh';
+    const permissionLabel = (user.role === 'host' || user.role === 'teacher')
+      ? 'Quyền Quản trị viên toàn hệ thống'
+      : user.role === 'assistant_teacher'
+        ? 'Quản lý các lớp học được phân công'
+        : 'Giới hạn trong Lớp học cá nhân';
+
     return `
-      <div class="flex-1 flex flex-col gap-stack-lg max-w-container-max mx-auto w-full">
+      <div class="flex-1 min-w-0 max-w-full flex flex-col gap-stack-lg max-w-container-max mx-auto w-full">
         <div>
           <h2 class="font-display-lg text-headline-lg md:text-display-lg text-on-surface">Cài đặt & Tài khoản Cá nhân</h2>
           <p class="font-body-md text-sm text-on-surface-variant">Quản lý bảo mật tài khoản và thông tin hệ thống.</p>
@@ -7870,9 +8391,9 @@ window.App = {
               <span class="material-symbols-outlined text-primary">badge</span> Tài khoản của bạn
             </h3>
             <div class="space-y-2 text-xs">
-              <p><span class="font-bold text-outline">Họ và tên:</span> ${user.full_name}</p>
-              <p><span class="font-bold text-outline">Tên đăng nhập:</span> @${user.username}</p>
-              <p><span class="font-bold text-outline">Vai trò:</span> ${(user.role === 'host' || user.role === 'teacher') ? 'Quản trị viên (Host)' : user.role === 'assistant_teacher' ? 'Giáo viên phụ' : 'Học sinh'}</p>
+              <p><span class="font-bold text-outline">Họ và tên:</span> ${escapeHtml(user.full_name)}</p>
+              <p><span class="font-bold text-outline">Tên đăng nhập:</span> @${escapeHtml(user.username)}</p>
+              <p><span class="font-bold text-outline">Vai trò:</span> ${roleLabel}</p>
             </div>
             <div class="pt-3 border-t border-outline-variant/30">
               <button onclick="App.openChangeMyPasswordModal()" class="w-full bg-primary text-on-primary py-2.5 rounded-xl font-bold text-xs btn-press flex items-center justify-center gap-1.5 hover-lift">
@@ -7886,9 +8407,9 @@ window.App = {
               <span class="material-symbols-outlined text-green-700">security</span> Bảo mật & Phiên làm việc
             </h3>
             <div class="space-y-2 text-xs">
-              <p class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-green-500"></span> <strong>Bản quyền:</strong> ${CONFIG.BRAND.FOOTER_COPYRIGHT}</p>
+              <p class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-green-500"></span> <strong>Bản quyền:</strong> ${escapeHtml(CONFIG.BRAND.FOOTER_COPYRIGHT)}</p>
               <p class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-green-500"></span> <strong>Phiên đăng nhập:</strong> Lưu vào Cookies 30 ngày</p>
-              <p class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-green-500"></span> <strong>Phân quyền:</strong> ${user.role === 'student' ? 'Giới hạn trong Lớp học cá nhân' : 'Quyền Quản trị viên'}</p>
+              <p class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-green-500"></span> <strong>Phân quyền:</strong> ${permissionLabel}</p>
             </div>
             <div class="pt-3 border-t border-outline-variant/30">
               <button onclick="App.handleLogout()" class="w-full bg-error text-on-error py-2.5 rounded-xl font-bold text-xs btn-press flex items-center justify-center gap-1.5 hover:bg-red-700">
@@ -7899,7 +8420,7 @@ window.App = {
           ${(user.role === 'host' || user.role === 'teacher') ? `
           <!-- Gemini AI Shared Database Key Configuration Card -->
           <div class="bg-surface-container-lowest p-6 rounded-2xl ambient-shadow border border-primary/20 space-y-4 md:col-span-2">
-            <div class="flex items-center justify-between">
+            <div class="flex items-center justify-between gap-2 flex-wrap">
               <h3 class="font-headline-md text-base font-bold text-on-surface flex items-center gap-2">
                 <span class="material-symbols-outlined text-primary">psychology</span> Cấu Hình Gemini AI Dùng Chung (Đồng bộ Database Supabase)
               </h3>
@@ -7916,11 +8437,12 @@ window.App = {
                 <input 
                   type="password" 
                   id="shared-gemini-key-input" 
+                  autocomplete="off"
                   placeholder="Nhập hoặc dán Gemini API Key mới tại đây..." 
                   class="w-full bg-surface-container pl-9 pr-10 py-2 rounded-xl border border-outline-variant/50 text-xs text-on-surface focus:outline-none focus:border-primary font-mono"
-                  value="${CONFIG.GEMINI.API_KEY || ''}"
+                  value="${escapeHtml(CONFIG.GEMINI.API_KEY || '')}"
                 />
-                <button type="button" onclick="const i = document.getElementById('shared-gemini-key-input'); i.type = i.type === 'password' ? 'text' : 'password';" class="absolute right-3 top-1/2 -translate-y-1/2 text-outline hover:text-on-surface text-xs">
+                <button type="button" onclick="const i = document.getElementById('shared-gemini-key-input'); i.type = i.type === 'password' ? 'text' : 'password';" class="absolute right-3 top-1/2 -translate-y-1/2 text-outline hover:text-on-surface text-xs" title="Hiện/ẩn khóa API">
                   <span class="material-symbols-outlined text-base">visibility</span>
                 </button>
               </div>
@@ -7955,6 +8477,7 @@ window.App = {
     try {
       await SupabaseService.updateSystemConfig(key);
       CONFIG.GEMINI.API_KEY = key;
+      GeminiService.setApiKey(key);
       alert("✅ Đã lưu cấu hình Gemini API Key vào Database chung thành công! Tất cả người dùng và thiết bị khác đều sẽ sử dụng khóa này.");
       this.render();
     } catch (e) {
