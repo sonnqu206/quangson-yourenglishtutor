@@ -8,6 +8,7 @@ import { CONFIG } from './config.js';
 import { AuthService } from './services/authService.js';
 import { SupabaseService } from './services/supabaseService.js';
 import { GeminiService } from './services/geminiService.js';
+import { DictionaryService } from './services/dictionaryService.js';
 import { ExcelService } from './services/excelService.js';
 import { audioService } from './services/audioService.js';
 
@@ -1121,10 +1122,23 @@ window.App = {
     if (saveBtn) saveBtn.disabled = true;
 
     try {
+      const targetClassId = Number(document.getElementById('import-ai-target-class')?.value || this.getEffectiveClassId());
+      const isHUST = this.isHUSTClass(targetClassId);
       const terms = await GeminiService.extractVocabularyFromText(state.pendingImportRawText, note);
       if (!terms || terms.length === 0) {
         showToast("AI không phát hiện được từ vựng hoặc thuật ngữ nào trong nội dung này!", "warning");
         return;
+      }
+
+      // Chuẩn hóa IPA chuẩn Anh-Anh (UK) trực tiếp từ Free Dictionary API cho lớp thường và bỏ ví dụ
+      if (!isHUST) {
+        const loadingText = document.getElementById('import-ai-loading-text');
+        if (loadingText) loadingText.textContent = `Đang chuẩn hóa phiên âm IPA (UK) từ từ điển cho ${terms.length} từ...`;
+        const ukIpas = await DictionaryService.lookupUkIpaBatch(terms.map(t => t.word));
+        terms.forEach((t, idx) => {
+          if (ukIpas[idx]) t.ipa = ukIpas[idx];
+          t.example = "";
+        });
       }
 
       state.pendingImportExtractedTerms = terms;
@@ -1142,8 +1156,8 @@ window.App = {
             <td class="p-2.5 font-bold text-primary">${escapeHtml(t.word)}</td>
             <td class="p-2.5 font-mono text-outline text-xs">${escapeHtml(t.ipa || '')}</td>
             <td class="p-2.5 font-medium text-on-surface">${escapeHtml(t.meaning)}</td>
-            <td class="p-2.5 text-xs text-on-surface-variant max-w-xs truncate" title="${escapeHtml(t.example || t.definition || '')}">
-              ${escapeHtml(t.example || t.definition || '')}
+            <td class="p-2.5 text-xs text-on-surface-variant max-w-xs truncate" title="${escapeHtml(isHUST ? (t.definition || t.example || '') : '')}">
+              ${escapeHtml(isHUST ? (t.definition || t.example || '') : '')}
             </td>
           </tr>
         `).join('');
@@ -1151,7 +1165,7 @@ window.App = {
 
       if (previewContainer) previewContainer.classList.remove('hidden');
       if (saveBtn) saveBtn.disabled = false;
-      showToast(`⚡ Gemini AI đã trích xuất thành công ${terms.length} từ vựng!`, "success");
+      showToast(`⚡ Đã trích xuất ${terms.length} từ vựng kèm IPA chuẩn UK!`, "success");
     } catch (err) {
       console.error("Lỗi khi trích xuất từ vựng AI:", err);
       showToast("Lỗi trích xuất AI: " + err.message, "error");
@@ -1188,8 +1202,28 @@ window.App = {
     try {
       let terms = [];
       if (!isHUST) {
-        // Lớp thường: đọc thông minh theo tên tiêu đề cột (Word, IPA, Meaning, Example, Is_Grammar)
+        // Lớp thường: đọc thông minh theo tên tiêu đề cột (Word, IPA, Meaning, Is_Grammar)
         terms = await ExcelService.parseFile(file);
+        // Tự động tra IPA chuẩn UK từ Free Dictionary API cho mọi từ thiếu IPA (bỏ cột ví dụ)
+        const loading = document.getElementById('import-ai-loading');
+        const loadingText = document.getElementById('import-ai-loading-text');
+        if (loading) loading.classList.remove('hidden');
+        if (loadingText) loadingText.textContent = `Đang tra phiên âm IPA chuẩn UK từ từ điển cho ${terms.length} từ...`;
+        try {
+          const ukIpas = await DictionaryService.lookupUkIpaBatch(
+            terms.map(t => (t.ipa && t.ipa.trim()) ? "" : t.word),
+            (done, total) => {
+              if (loadingText) loadingText.textContent = `Đang tra IPA chuẩn UK từ từ điển (${done}/${total})...`;
+            }
+          );
+          terms = terms.map((t, idx) => ({
+            ...t,
+            ipa: (t.ipa && t.ipa.trim()) ? t.ipa.trim() : (ukIpas[idx] || ""),
+            example: ""
+          }));
+        } finally {
+          if (loading) loading.classList.add('hidden');
+        }
       } else {
         // Lớp HUST: cấu trúc 4 cột chuyên ngành (Terms, Nghĩa TV, Definition EN, Definition VN)
         const buffer = await file.arrayBuffer();
@@ -2423,23 +2457,62 @@ window.App = {
       return;
     }
 
-    // Các lớp thường: Dùng Gemini AI để tạo phiên âm IPA chuẩn và ví dụ
+    // Các lớp thường: Gọi thẳng Free Dictionary API để lấy phiên âm IPA chuẩn Anh-Anh (UK), KHÔNG tạo câu ví dụ
     state.isSavingBatchTable = true;
-    state.batchSaveProgressText = `✨ Gemini AI đang tạo phiên âm IPA chuẩn & câu ví dụ cho ${validRows.length} từ...`;
+    state.batchSaveProgressText = `📖 Đang tra phiên âm IPA chuẩn Anh-Anh (UK) miễn phí cho ${validRows.length} từ...`;
     this.render();
 
     try {
-      const enrichedRows = await GeminiService.enrichTableVocabularyBatch(validRows, (msg) => {
-        state.batchSaveProgressText = msg;
-        this.render();
+      const ukIpas = await DictionaryService.lookupUkIpaBatch(
+        validRows.map(r => (r.ipa && r.ipa.trim()) ? "" : r.word.trim()),
+        (done, total, word) => {
+          state.batchSaveProgressText = `📖 Đang tra IPA chuẩn UK từ từ điển (${done}/${total}): ${word}`;
+          this.render();
+        }
+      );
+
+      let enrichedRows = validRows.map((r, idx) => ({
+        word: r.word.trim(),
+        meaning: (r.meaning || "").trim(),
+        ipa: (r.ipa && r.ipa.trim()) ? r.ipa.trim() : (ukIpas[idx] || ""),
+        example: "",
+        is_grammar: Boolean(r.word.includes('+') || r.word.toLowerCase().startsWith('used to'))
+      }));
+
+      // Chỉ gọi Gemini AI dự phòng cho những dòng còn thiếu nghĩa hoặc thiếu IPA (ví dụ cụm ngữ pháp không có trong từ điển)
+      const missingIndices = [];
+      enrichedRows.forEach((row, idx) => {
+        if (!row.meaning || !row.ipa) missingIndices.push(idx);
       });
+
+      if (missingIndices.length > 0) {
+        try {
+          state.batchSaveProgressText = `✨ Đang bổ sung IPA UK / nghĩa cho ${missingIndices.length} mục chưa có trong từ điển...`;
+          this.render();
+          const subset = missingIndices.map(i => enrichedRows[i]);
+          const aiFilled = await GeminiService.enrichTableVocabularyBatch(subset);
+          missingIndices.forEach((origIdx, k) => {
+            if (aiFilled[k]) {
+              if (!enrichedRows[origIdx].meaning && aiFilled[k].meaning) {
+                enrichedRows[origIdx].meaning = aiFilled[k].meaning;
+              }
+              if (!enrichedRows[origIdx].ipa && aiFilled[k].ipa) {
+                enrichedRows[origIdx].ipa = aiFilled[k].ipa;
+              }
+              enrichedRows[origIdx].is_grammar = Boolean(enrichedRows[origIdx].is_grammar || aiFilled[k].is_grammar);
+            }
+          });
+        } catch (aiErr) {
+          console.warn("Bỏ qua bổ sung Gemini (vẫn lưu IPA UK từ từ điển):", aiErr);
+        }
+      }
 
       state.batchSaveProgressText = `Đang lưu ${enrichedRows.length} từ vựng vào Supabase...`;
       this.render();
 
       const inserted = await SupabaseService.bulkInsertVocabulary(enrichedRows, classId, lessonId);
 
-      showToast(`Đã lưu thành công ${inserted.length} từ vựng mới vào Lớp học! 🎉`, "success");
+      showToast(`Đã lưu thành công ${inserted.length} từ vựng mới (IPA chuẩn UK) vào Lớp học! 🎉`, "success");
       
       state.batchTableRows = [
         { id: 1, word: "", meaning: "", definition_en: "", definition_vn: "", example: "", ipa: "" },
@@ -2737,17 +2810,16 @@ window.App = {
             </div>
           `;
         } else {
-          // CÁC LỚP KHÁC: Từ vựng | Phiên âm IPA | Nghĩa tiếng Việt | Ví dụ / Định nghĩa
+          // CÁC LỚP KHÁC: Từ vựng | Phiên âm IPA (UK) | Nghĩa tiếng Việt (đã bỏ cột Ví dụ)
           contentEl.innerHTML = `
             <div class="overflow-x-auto rounded-2xl border border-outline-variant/30 shadow-sm">
               <table class="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr class="bg-surface-container-low text-on-surface-variant font-bold border-b border-outline-variant/30 uppercase tracking-wider text-[11px]">
                     <th class="p-3.5 w-12 text-center">STT</th>
-                    <th class="p-3.5 w-40">Từ vựng</th>
-                    <th class="p-3.5 w-32 font-mono">Phiên âm IPA</th>
-                    <th class="p-3.5 w-48">Nghĩa tiếng Việt</th>
-                    <th class="p-3.5 min-w-[220px]">Ví dụ / Định nghĩa</th>
+                    <th class="p-3.5 w-48">Từ vựng</th>
+                    <th class="p-3.5 w-40 font-mono">Phiên âm IPA</th>
+                    <th class="p-3.5">Nghĩa tiếng Việt</th>
                   </tr>
                 </thead>
                 <tbody class="divide-y divide-outline-variant/20 bg-surface-container-lowest">
@@ -2764,7 +2836,6 @@ window.App = {
                       </td>
                       <td class="p-3.5 text-outline font-mono text-[11px]">${escapeHtml(w.ipa || '')}</td>
                       <td class="p-3.5 font-semibold text-on-surface">${escapeHtml(w.meaning || '')}</td>
-                      <td class="p-3.5 text-on-surface-variant italic leading-relaxed">${escapeHtml(w.example || '')}</td>
                     </tr>
                   `).join('')}
                 </tbody>
@@ -2992,8 +3063,6 @@ window.App = {
     if (ipaInput) ipaInput.value = '';
     const defInput = document.getElementById('input-vocab-definition');
     if (defInput) defInput.value = '';
-    const exInput = document.getElementById('input-vocab-example');
-    if (exInput) exInput.value = '';
     const grammarCheck = document.getElementById('input-vocab-is-grammar');
     if (grammarCheck) grammarCheck.checked = false;
 
@@ -3001,19 +3070,11 @@ window.App = {
     const targetClass = state.classes.find(c => Number(c.id) === Number(targetClassId));
     const isHUSTOrChild = Boolean(targetClass && (targetClass.category === 'HUST' || targetClass.category === 'HUST_CHILD' || targetClass.id === 11 || targetClass.parent_id === 11));
     const wrapperDef = document.getElementById('wrapper-vocab-definition');
-    const wrapperEx = document.getElementById('wrapper-vocab-example');
     if (wrapperDef) {
       if (isHUSTOrChild) {
         wrapperDef.classList.remove('hidden');
       } else {
         wrapperDef.classList.add('hidden');
-      }
-    }
-    if (wrapperEx) {
-      if (isHUSTOrChild) {
-        wrapperEx.classList.add('hidden');
-      } else {
-        wrapperEx.classList.remove('hidden');
       }
     }
 
@@ -3028,17 +3089,16 @@ window.App = {
     const lessonSelect = document.getElementById(selectId);
     if (lessonSelect) {
       if (classLessons.length > 0) {
-        lessonSelect.innerHTML = classLessons.map(l => `<option value="${l.id}">${l.title}</option>`).join('');
+        lessonSelect.innerHTML = classLessons.map(l => `<option value="${l.id}">${escapeHtml(l.title)}</option>`).join('');
       } else {
         lessonSelect.innerHTML = `<option value="1">Unit mặc định</option>`;
       }
     }
 
-    // Toggle definition vs example field
+    // Toggle definition field ONLY for HUST classes
     const targetClass = state.classes.find(c => Number(c.id) === Number(targetClassId));
     const isHUSTOrChild = Boolean(targetClass && (targetClass.category === 'HUST' || targetClass.category === 'HUST_CHILD' || targetClass.id === 11 || targetClass.parent_id === 11));
     const wrapperDef = document.getElementById(mode === 'create' ? 'wrapper-vocab-definition' : 'wrapper-edit-vocab-definition');
-    const wrapperEx = document.getElementById(mode === 'create' ? 'wrapper-vocab-example' : 'wrapper-edit-vocab-example');
     if (wrapperDef) {
       if (isHUSTOrChild) {
         wrapperDef.classList.remove('hidden');
@@ -3046,12 +3106,33 @@ window.App = {
         wrapperDef.classList.add('hidden');
       }
     }
-    if (wrapperEx) {
-      if (isHUSTOrChild) {
-        wrapperEx.classList.add('hidden');
-      } else {
-        wrapperEx.classList.remove('hidden');
-      }
+  },
+
+  async autoLookupCreateVocabIpa() {
+    const classId = Number(document.getElementById('input-vocab-class')?.value || state.selectedClassDetailId || this.getEffectiveClassId());
+    if (this.isHUSTClass(classId)) return;
+    const word = document.getElementById('input-vocab-word')?.value?.trim();
+    const ipaInput = document.getElementById('input-vocab-ipa');
+    if (!word || !ipaInput || ipaInput.value.trim()) return;
+
+    const ukIpa = await DictionaryService.lookupUkIpa(word);
+    // Chỉ điền nếu ô từ vẫn giữ nguyên giá trị và ô IPA vẫn đang trống
+    if (ukIpa && document.getElementById('input-vocab-word')?.value?.trim() === word && !ipaInput.value.trim()) {
+      ipaInput.value = ukIpa;
+    }
+  },
+
+  async autoLookupEditVocabIpa() {
+    const id = Number(document.getElementById('input-edit-vocab-id')?.value);
+    const currentItem = state.vocabulary.find(v => Number(v.id) === id);
+    if (currentItem && this.isHUSTClass(currentItem.class_id)) return;
+    const word = document.getElementById('input-edit-vocab-word')?.value?.trim();
+    const ipaInput = document.getElementById('input-edit-vocab-ipa');
+    if (!word || !ipaInput || ipaInput.value.trim()) return;
+
+    const ukIpa = await DictionaryService.lookupUkIpa(word);
+    if (ukIpa && document.getElementById('input-edit-vocab-word')?.value?.trim() === word && !ipaInput.value.trim()) {
+      ipaInput.value = ukIpa;
     }
   },
 
@@ -3059,7 +3140,7 @@ window.App = {
     const wordInput = document.getElementById('input-vocab-word');
     const word = wordInput?.value?.trim();
     if (!word) {
-      showToast("Vui lòng nhập từ tiếng Anh trước khi bấm AI tra cứu!", "error");
+      showToast("Vui lòng nhập từ tiếng Anh trước khi tra IPA!", "error");
       wordInput?.focus();
       return;
     }
@@ -3067,37 +3148,54 @@ window.App = {
     const btn = document.getElementById('btn-ai-enrich-create');
     if (btn) {
       btn.disabled = true;
-      btn.innerHTML = `<span class="material-symbols-outlined text-sm animate-spin">progress_activity</span> <span>Đang tra AI...</span>`;
+      btn.innerHTML = `<span class="material-symbols-outlined text-sm animate-spin">progress_activity</span> <span>Đang tra...</span>`;
     }
 
     try {
-      const result = await GeminiService.enrichVocabulary(word);
-      if (result) {
-        const meaningInput = document.getElementById('input-vocab-meaning');
-        if (meaningInput && !meaningInput.value.trim() && result.meaning) {
-          meaningInput.value = result.meaning;
+      const ipaInput = document.getElementById('input-vocab-ipa');
+      const meaningInput = document.getElementById('input-vocab-meaning');
+      const grammarCheck = document.getElementById('input-vocab-is-grammar');
+
+      // 1. Ưu tiên gọi thẳng Free Dictionary API (miễn phí, tốc độ cao, chuẩn Anh-Anh UK)
+      let foundIpa = await DictionaryService.lookupUkIpa(word);
+      if (foundIpa && ipaInput) {
+        ipaInput.value = foundIpa;
+      }
+
+      // 2. Chỉ gọi Gemini dự phòng nếu chưa có nghĩa tiếng Việt hoặc từ điển chưa có IPA (cụm ngữ pháp)
+      const needMeaning = Boolean(meaningInput && !meaningInput.value.trim());
+      if (!foundIpa || needMeaning) {
+        try {
+          const result = await GeminiService.enrichVocabulary(word, meaningInput?.value?.trim() || "");
+          if (result) {
+            if (meaningInput && !meaningInput.value.trim() && result.meaning) {
+              meaningInput.value = result.meaning;
+            }
+            if (!foundIpa && ipaInput && result.ipa) {
+              ipaInput.value = result.ipa;
+              foundIpa = result.ipa;
+            }
+            if (grammarCheck && typeof result.is_grammar === 'boolean') {
+              grammarCheck.checked = result.is_grammar;
+            }
+          }
+        } catch (aiErr) {
+          console.warn("Gemini fallback skipped:", aiErr);
         }
-        const ipaInput = document.getElementById('input-vocab-ipa');
-        if (ipaInput && result.ipa) {
-          ipaInput.value = result.ipa;
-        }
-        const exInput = document.getElementById('input-vocab-example');
-        if (exInput && !exInput.value.trim() && result.example) {
-          exInput.value = result.example;
-        }
-        const grammarCheck = document.getElementById('input-vocab-is-grammar');
-        if (grammarCheck && typeof result.is_grammar === 'boolean') {
-          grammarCheck.checked = result.is_grammar;
-        }
-        showToast("Gemini AI đã tự động điền IPA thành công! ✨", "success");
+      }
+
+      if (foundIpa) {
+        showToast(`Đã cập nhật IPA chuẩn UK: ${foundIpa} ✨`, "success");
+      } else {
+        showToast("Không tìm thấy phiên âm trong từ điển miễn phí cho từ/cụm này, bạn có thể tự nhập IPA.", "warning");
       }
     } catch (err) {
-      console.warn("AI enrich failed:", err);
-      showToast("Không thể tra AI lúc này, vui lòng tự nhập tay.", "error");
+      console.warn("Lookup IPA failed:", err);
+      showToast("Không thể tra từ điển lúc này, vui lòng thử lại hoặc tự nhập tay.", "error");
     } finally {
       if (btn) {
         btn.disabled = false;
-        btn.innerHTML = `<span class="material-symbols-outlined text-sm">auto_awesome</span> <span>AI Điền</span>`;
+        btn.innerHTML = `<span class="material-symbols-outlined text-sm">menu_book</span> <span>Tra IPA UK</span>`;
       }
     }
   },
@@ -3114,7 +3212,7 @@ window.App = {
     const lessonId = lessonVal ? Number(lessonVal) : (state.selectedLessonId || null);
     const word = document.getElementById('input-vocab-word')?.value?.trim();
     const meaning = document.getElementById('input-vocab-meaning')?.value?.trim();
-    const ipa = document.getElementById('input-vocab-ipa')?.value?.trim() || "";
+    let ipa = document.getElementById('input-vocab-ipa')?.value?.trim() || "";
     const isGrammar = Boolean(document.getElementById('input-vocab-is-grammar')?.checked);
 
     if (!word || !meaning) {
@@ -3126,8 +3224,13 @@ window.App = {
       const targetClass = state.classes.find(c => Number(c.id) === Number(classId));
       const isHUSTOrChild = Boolean(targetClass && (targetClass.category === 'HUST' || targetClass.category === 'HUST_CHILD' || targetClass.id === 11 || targetClass.parent_id === 11));
       const definition = document.getElementById('input-vocab-definition')?.value?.trim() || "";
-      const exVal = document.getElementById('input-vocab-example')?.value?.trim() || "";
-      const finalExample = isHUSTOrChild ? definition : exVal;
+      const finalExample = isHUSTOrChild ? definition : "";
+
+      // Tự động gọi Free Dictionary API lấy IPA chuẩn Anh-Anh (UK) nếu người dùng để trống IPA ở lớp thường
+      if (!isHUSTOrChild && !ipa) {
+        const autoUkIpa = await DictionaryService.lookupUkIpa(word);
+        if (autoUkIpa) ipa = autoUkIpa;
+      }
 
       const item = await SupabaseService.addVocabulary({
         class_id: classId,
@@ -3140,12 +3243,10 @@ window.App = {
         is_grammar: isGrammar
       });
 
-      showToast(`Đã thêm từ "${word}" vào bài học thành công! 🎉`, "success");
+      showToast(`Đã thêm từ "${word}"${ipa && !isHUSTOrChild ? ` (${ipa})` : ''} thành công! 🎉`, "success");
       this.closeModal('create-vocabulary-modal');
       const defInput = document.getElementById('input-vocab-definition');
       if (defInput) defInput.value = '';
-      const exInput = document.getElementById('input-vocab-example');
-      if (exInput) exInput.value = '';
       const wordInput = document.getElementById('input-vocab-word');
       if (wordInput) wordInput.value = '';
       const meanInput = document.getElementById('input-vocab-meaning');
@@ -3209,24 +3310,13 @@ window.App = {
     const defInput = document.getElementById('input-edit-vocab-definition');
     if (defInput) defInput.value = isHUSTOrChild ? (item.definition || item.example || item.en || "") : "";
 
-    const exInput = document.getElementById('input-edit-vocab-example');
-    if (exInput) exInput.value = isHUSTOrChild ? "" : (item.example || "");
-
-    // Toggle definition vs example field
+    // Toggle definition field ONLY for HUST classes
     const wrapperEditDef = document.getElementById('wrapper-edit-vocab-definition');
-    const wrapperEditEx = document.getElementById('wrapper-edit-vocab-example');
     if (wrapperEditDef) {
       if (isHUSTOrChild) {
         wrapperEditDef.classList.remove('hidden');
       } else {
         wrapperEditDef.classList.add('hidden');
-      }
-    }
-    if (wrapperEditEx) {
-      if (isHUSTOrChild) {
-        wrapperEditEx.classList.add('hidden');
-      } else {
-        wrapperEditEx.classList.remove('hidden');
       }
     }
 
@@ -3256,31 +3346,47 @@ window.App = {
     const btn = document.getElementById('btn-ai-enrich-edit');
     if (btn) {
       btn.disabled = true;
-      btn.innerHTML = `<span class="material-symbols-outlined text-sm animate-spin">progress_activity</span> <span>Đang tra AI...</span>`;
+      btn.innerHTML = `<span class="material-symbols-outlined text-sm animate-spin">progress_activity</span> <span>Đang tra...</span>`;
     }
 
     try {
-      const result = await GeminiService.enrichVocabulary(word);
-      if (result) {
-        const ipaInput = document.getElementById('input-edit-vocab-ipa');
-        if (ipaInput && result.ipa) ipaInput.value = result.ipa;
-        const exInput = document.getElementById('input-edit-vocab-example');
-        if (exInput && !exInput.value.trim() && result.example) {
-          exInput.value = result.example;
+      const ipaInput = document.getElementById('input-edit-vocab-ipa');
+      const grammarCheck = document.getElementById('input-edit-vocab-is-grammar');
+
+      // 1. Gọi thẳng Free Dictionary API lấy IPA chuẩn Anh-Anh (UK)
+      let foundIpa = await DictionaryService.lookupUkIpa(word);
+      if (foundIpa && ipaInput) {
+        ipaInput.value = foundIpa;
+      }
+
+      // 2. Dự phòng Gemini nếu từ điển miễn phí không có (cụm ngữ pháp)
+      if (!foundIpa) {
+        try {
+          const result = await GeminiService.enrichVocabulary(word);
+          if (result && result.ipa && ipaInput) {
+            ipaInput.value = result.ipa;
+            foundIpa = result.ipa;
+          }
+          if (grammarCheck && typeof result?.is_grammar === 'boolean') {
+            grammarCheck.checked = result.is_grammar;
+          }
+        } catch (aiErr) {
+          console.warn("Gemini edit fallback skipped:", aiErr);
         }
-        const grammarCheck = document.getElementById('input-edit-vocab-is-grammar');
-        if (grammarCheck && typeof result.is_grammar === 'boolean') {
-          grammarCheck.checked = result.is_grammar;
-        }
-        showToast("Gemini AI đã cập nhật lại IPA & ví dụ! ✨", "success");
+      }
+
+      if (foundIpa) {
+        showToast(`Đã cập nhật lại IPA chuẩn UK: ${foundIpa} ✨`, "success");
+      } else {
+        showToast("Không tìm thấy phiên âm trong từ điển cho từ/cụm này.", "warning");
       }
     } catch (err) {
       console.warn(err);
-      showToast("Không thể tra cứu AI lúc này.", "error");
+      showToast("Không thể tra từ điển lúc này.", "error");
     } finally {
       if (btn) {
         btn.disabled = false;
-        btn.innerHTML = `<span class="material-symbols-outlined text-sm">auto_awesome</span> <span>AI Cập nhật</span>`;
+        btn.innerHTML = `<span class="material-symbols-outlined text-sm">menu_book</span> <span>Tra IPA UK</span>`;
       }
     }
   },
@@ -3292,10 +3398,8 @@ window.App = {
     const lessonId = (lessonVal && !isNaN(Number(lessonVal))) ? Number(lessonVal) : null;
     const word = document.getElementById('input-edit-vocab-word')?.value?.trim();
     const meaning = document.getElementById('input-edit-vocab-meaning')?.value?.trim();
-    const ipa = document.getElementById('input-edit-vocab-ipa')?.value?.trim() || "";
+    let ipa = document.getElementById('input-edit-vocab-ipa')?.value?.trim() || "";
     const definition = document.getElementById('input-edit-vocab-definition')?.value?.trim() || "";
-    const exInputEl = document.getElementById('input-edit-vocab-example');
-    const exVal = exInputEl ? exInputEl.value.trim() : undefined;
     const isGrammar = Boolean(document.getElementById('input-edit-vocab-is-grammar')?.checked);
 
     if (!id || !word || !meaning) {
@@ -3312,10 +3416,13 @@ window.App = {
     const targetClass = state.classes.find(c => Number(c.id) === Number(currentItem?.class_id));
     const isHUSTOrChild = Boolean(targetClass && (targetClass.category === 'HUST' || targetClass.category === 'HUST_CHILD' || targetClass.id === 11 || targetClass.parent_id === 11));
 
-    // Cho phép người dùng xóa trắng ô ví dụ/định nghĩa khi chủ động sửa
-    const example = isHUSTOrChild 
-      ? definition
-      : (exVal !== undefined ? exVal : (currentItem?.example || ""));
+    // Tự động lấy IPA chuẩn UK nếu người dùng để trống ở lớp thường
+    if (!isHUSTOrChild && !ipa) {
+      const autoUkIpa = await DictionaryService.lookupUkIpa(word);
+      if (autoUkIpa) ipa = autoUkIpa;
+    }
+
+    const example = isHUSTOrChild ? definition : "";
 
     try {
       const payloadToUpdate = {
@@ -4804,7 +4911,7 @@ window.App = {
             <p class="font-body-md text-sm text-on-surface-variant">
               ${isHUST 
                 ? 'Nhập thuật ngữ chuyên ngành HUST với 4 cột chuẩn: Terms, Nghĩa tiếng Việt, Definition (EN), Definition (VN). Hỗ trợ nhập trực tiếp file Excel không qua AI!' 
-                : 'Nhập từ vựng nhanh với phím điều hướng Excel, hỗ trợ dán Clipboard, nạp file Excel trực tiếp và tự động tạo IPA + Ví dụ bằng AI.'}
+                : 'Nhập từ vựng nhanh với phím điều hướng Excel, hỗ trợ dán Clipboard, nạp file Excel trực tiếp và tự động tra phiên âm IPA chuẩn Anh-Anh (UK) miễn phí từ từ điển.'}
             </p>
           </div>
         </div>
@@ -5014,7 +5121,7 @@ window.App = {
             <div class="text-xs text-on-surface-variant">
               ${isHUST 
                 ? '💡 <strong>Chế độ HUST:</strong> 4 cột chuyên biệt <em>Terms</em>, <em>Nghĩa tiếng Việt</em>, <em>Definition (EN)</em>, <em>Definition (VN)</em>. Lưu trực tiếp vào Database không qua AI!' 
-                : '💡 <strong>Mẹo AI:</strong> Chỉ cần gõ <em>Từ vựng</em> và <em>Nghĩa</em>, <strong>Gemini AI</strong> sẽ tự động tạo <strong>Phiên âm chuẩn IPA</strong> khi lưu!'}
+                : '💡 <strong>Tự động tra IPA UK:</strong> Chỉ cần gõ <em>Từ vựng</em> và <em>Nghĩa</em>, hệ thống sẽ gọi thẳng <strong>Free Dictionary API</strong> để lấy <strong>Phiên âm chuẩn Anh-Anh (UK)</strong> khi lưu!'}
             </div>
 
             <div class="flex items-center gap-3">
@@ -5479,7 +5586,7 @@ window.App = {
                           </span>
                         </div>
                         <p class="font-body-md text-sm font-semibold text-on-surface mb-2">${escapeHtml(item.meaning)}</p>
-                        ${item.example ? `<p class="text-xs italic text-on-surface-variant mb-3">"${escapeHtml(item.example)}"</p>` : ''}
+                        ${isHUSTFamily && item.example ? `<p class="text-xs italic text-on-surface-variant mb-3">"${escapeHtml(item.example)}"</p>` : ''}
                       </div>
 
                       <div class="flex items-center justify-between pt-3 border-t border-outline-variant/30 text-xs gap-2">
@@ -6181,7 +6288,7 @@ window.App = {
 
                   <div class="my-3 space-y-1.5">
                     <p class="font-body-md text-on-surface font-medium text-xs leading-relaxed">${escapeHtml(item.meaning)}</p>
-                    ${item.example ? `<p class="text-[11px] italic text-on-surface-variant bg-surface-container-low/70 px-2.5 py-1.5 rounded-lg border border-outline-variant/20">"${escapeHtml(item.example)}"</p>` : ''}
+                    ${this.isHUSTClass(targetClassId) && item.example ? `<p class="text-[11px] italic text-on-surface-variant bg-surface-container-low/70 px-2.5 py-1.5 rounded-lg border border-outline-variant/20">"${escapeHtml(item.example)}"</p>` : ''}
                   </div>
                 </div>
 
@@ -6416,11 +6523,6 @@ window.App = {
                     ${currentWord.ipa ? `<p class="font-mono text-xs text-outline">${escapeHtml(currentWord.ipa)}</p>` : ''}
                   </div>
                   <h3 class="font-headline-md text-2xl font-bold text-on-surface mb-2">${escapeHtml(currentWord.meaning)}</h3>
-                  ${currentWord.example ? `
-                    <div class="p-3 rounded-xl bg-surface-container/60 border border-outline-variant/30 text-xs italic text-on-surface-variant max-w-md mx-auto">
-                      "${escapeHtml(currentWord.example)}"
-                    </div>
-                  ` : ''}
                 </div>
               `}
 
@@ -6735,7 +6837,7 @@ window.App = {
 
                 ${currentQ.explanation ? `
                   <p class="text-xs text-on-surface-variant italic mt-1 bg-white/70 p-2.5 rounded-lg border border-outline-variant/20">
-                    💡 <strong>Giải thích & Ví dụ:</strong> ${escapeHtml(currentQ.explanation)}
+                    💡 <strong>Giải thích:</strong> ${escapeHtml(currentQ.explanation)}
                   </p>
                 ` : ''}
               </div>

@@ -183,25 +183,24 @@ export const GeminiService = {
   },
 
   /**
-   * Tự động tra cứu và bổ sung thông tin từ vựng tiếng Anh (IPA, Nghĩa tiếng Việt, Ví dụ, Ngữ pháp)
+   * Tự động tra cứu và bổ sung thông tin từ vựng tiếng Anh (IPA chuẩn Anh-Anh UK, Nghĩa tiếng Việt, Ngữ pháp)
+   * Không sinh câu ví dụ. Không chế IPA giả nếu thất bại.
    */
   async enrichVocabulary(word, customContext = "") {
     const cleanWord = word.trim();
-    const systemPrompt = `Bạn là một gia sư Tiếng Anh nhiệt tình, chuyên giảng giải ngữ pháp và từ vựng một cách chi tiết, dễ hiểu, có ví dụ minh họa sinh động. Luôn dùng tiếng Việt chuẩn sư phạm để giải thích.
+    const systemPrompt = `Bạn là chuyên gia ngữ âm và từ điển tiếng Anh chuẩn Anh-Anh (British English / Oxford & Cambridge).
 Nhiệm vụ: Phân tích từ hoặc cụm từ/cấu trúc ngữ pháp tiếng Anh và trả về ĐÚNG 1 ĐỐI TƯỢNG JSON thuần túy (không kèm markdown hay chữ thừa).
 
 Cấu trúc JSON:
 {
   "word": "từ hoặc cụm từ gốc",
-  "ipa": "phiên âm quốc tế IPA chuẩn Anh-Mỹ hoặc Anh-Anh, kẹp giữa dấu //",
+  "ipa": "phiên âm quốc tế IPA CHUẨN ANH-ANH (UK / British English, không dùng giọng Mỹ), kẹp giữa dấu //",
   "meaning": "định nghĩa tiếng Việt súc tích, chuẩn học thuật",
-  "example": "1 câu ví dụ tiếng Anh tự nhiên chứa từ này",
-  "example_vi": "bản dịch tiếng Việt của câu ví dụ",
   "part_of_speech": "Loại từ (n, v, adj, adv, phr v, grammar)",
   "is_grammar": boolean (true nếu là cấu trúc ngữ pháp/mẫu câu có dấu +, false nếu là từ vựng đơn)
 }`;
 
-    const userPrompt = `Hãy phân tích chi tiết cho từ/cụm từ tiếng Anh sau: "${cleanWord}"${customContext ? ` (Nghĩa gợi ý: ${customContext})` : ''}. Chỉ trả về JSON duy nhất.`;
+    const userPrompt = `Hãy phân tích từ/cụm từ tiếng Anh sau theo chuẩn IPA Anh-Anh (UK): "${cleanWord}"${customContext ? ` (Nghĩa gợi ý: ${customContext})` : ''}. Chỉ trả về JSON duy nhất.`;
 
     try {
       const responseText = await this.generateContent(userPrompt, systemPrompt);
@@ -211,19 +210,17 @@ Cấu trúc JSON:
         word: parsed.word || cleanWord,
         ipa: parsed.ipa || "",
         meaning: parsed.meaning || customContext || "",
-        example: parsed.example || "",
-        example_vi: parsed.example_vi || "",
+        example: "",
         part_of_speech: parsed.part_of_speech || "Từ vựng",
         is_grammar: Boolean(parsed.is_grammar || cleanWord.includes('+') || cleanWord.toLowerCase().startsWith('used to'))
       };
     } catch (e) {
-      console.warn("AI enrich parsing fallback for:", cleanWord, e);
+      console.warn("AI enrich fallback (no fake IPA) for:", cleanWord, e);
       return {
         word: cleanWord,
-        ipa: cleanWord.includes(" ") ? "/—/" : `/${cleanWord.toLowerCase()}/`,
-        meaning: customContext || "Từ vựng tiếng Anh",
-        example: `Students should practice using '${cleanWord}' in their daily English exercises.`,
-        example_vi: `Học sinh nên luyện tập sử dụng từ '${cleanWord}' trong các bài tập tiếng Anh hàng ngày.`,
+        ipa: "",
+        meaning: customContext || "",
+        example: "",
         part_of_speech: "Từ vựng",
         is_grammar: cleanWord.includes("+") || cleanWord.toLowerCase().startsWith("used to")
       };
@@ -231,60 +228,52 @@ Cấu trúc JSON:
   },
 
   /**
-   * Tự động tạo IPA và Ví dụ cho toàn bộ danh sách trong Bảng Nhập Liệu
+   * Bổ sung IPA chuẩn Anh-Anh (UK) và nghĩa tiếng Việt (nếu thiếu) cho danh sách từ chưa có trong từ điển
+   * Không sinh câu ví dụ và không chế IPA giả.
    */
   async enrichTableVocabularyBatch(rowsList, onProgress = null) {
     if (!rowsList || rowsList.length === 0) return [];
     
     const validRows = rowsList.filter(r => r.word && r.word.trim() !== "");
-    const systemPrompt = `Bạn là một gia sư Tiếng Anh nhiệt tình, chuyên giảng giải ngữ pháp và từ vựng một cách chi tiết, dễ hiểu, có ví dụ minh họa sinh động. Luôn dùng tiếng Việt chuẩn sư phạm để giải thích.
-Nhiệm vụ: Điền phiên âm IPA chuẩn quốc tế và 1 câu ví dụ tiếng Anh tự nhiên cho danh sách từ vựng/nghĩa được cung cấp.
+    const systemPrompt = `Bạn là chuyên gia từ điển tiếng Anh chuẩn Anh-Anh (British English / Oxford & Cambridge).
+Nhiệm vụ: Điền phiên âm IPA chuẩn Anh-Anh (UK) và dịch nghĩa tiếng Việt ngắn gọn (nếu dòng nào chưa có nghĩa) cho danh sách từ vựng được cung cấp. KHÔNG sinh câu ví dụ.
 Trả về DUY NHẤT 1 mảng JSON các object theo đúng thứ tự (không kèm markdown):
 [
   {
     "word": "từ gốc",
     "meaning": "nghĩa tiếng Việt đã cung cấp hoặc dịch chuẩn",
-    "ipa": "/phiên_âm_IPA/",
-    "example": "Câu ví dụ tiếng Anh chuẩn ngữ pháp có chứa từ này",
+    "ipa": "/phiên_âm_IPA_chuẩn_UK/",
     "is_grammar": boolean
   }
 ]`;
 
-    const userPrompt = `Danh sách từ vựng:\n${JSON.stringify(validRows.map(r => ({ word: r.word.trim(), meaning: r.meaning.trim() })))}`;
+    const userPrompt = `Danh sách từ vựng:\n${JSON.stringify(validRows.map(r => ({ word: r.word.trim(), meaning: (r.meaning || "").trim() })))}`;
 
     try {
-      if (onProgress) onProgress("Đang phân tích và tạo phiên âm IPA cùng câu ví dụ qua Gemini AI...");
+      if (onProgress) onProgress("Đang bổ sung IPA chuẩn UK cho các cụm từ đặc biệt qua Gemini AI...");
       const responseText = await this.generateContent(userPrompt, systemPrompt);
       const cleanJson = responseText.replace(/```json/gi, '').replace(/```/gi, '').trim();
       const parsed = JSON.parse(cleanJson);
       if (Array.isArray(parsed) && parsed.length === validRows.length) {
         return parsed.map((item, idx) => ({
           word: validRows[idx].word.trim(),
-          meaning: validRows[idx].meaning.trim() || item.meaning,
-          ipa: item.ipa || `/${validRows[idx].word.toLowerCase()}/`,
-          example: item.example || `Example sentence for ${validRows[idx].word}.`,
+          meaning: (validRows[idx].meaning || "").trim() || item.meaning || "",
+          ipa: (validRows[idx].ipa || "").trim() || item.ipa || "",
+          example: "",
           is_grammar: Boolean(item.is_grammar || validRows[idx].word.includes('+') || validRows[idx].word.toLowerCase().startsWith('used to'))
         }));
       }
     } catch (err) {
-      console.warn("Fast batch enrich fallback to sequential:", err);
+      console.warn("Gemini batch enrich skipped/failed:", err);
     }
 
-    // Fallback sequential
-    const enrichedResults = [];
-    for (let i = 0; i < validRows.length; i++) {
-      const r = validRows[i];
-      if (onProgress) onProgress(`Đang xử lý từ ${i + 1}/${validRows.length}: ${r.word}`);
-      const res = await this.enrichVocabulary(r.word, r.meaning);
-      enrichedResults.push({
-        word: r.word.trim(),
-        meaning: r.meaning.trim() || res.meaning,
-        ipa: res.ipa,
-        example: res.example,
-        is_grammar: res.is_grammar
-      });
-    }
-    return enrichedResults;
+    return validRows.map(r => ({
+      word: r.word.trim(),
+      meaning: (r.meaning || "").trim(),
+      ipa: (r.ipa || "").trim(),
+      example: "",
+      is_grammar: Boolean(r.word.includes('+') || r.word.toLowerCase().startsWith('used to'))
+    }));
   },
 
   /**
@@ -405,11 +394,7 @@ Trả về DUY NHẤT 1 mảng JSON các object theo đúng thứ tự (không k
         correctAnswer = item.meaning;
       }
 
-      const exampleText = String(item.example || "").trim();
-      const explanationParts = [`"${item.word}" ${item.ipa ? `(${item.ipa})` : ''}: ${item.meaning}.`];
-      if (exampleText) {
-        explanationParts.push(`Ví dụ: "${exampleText}"`);
-      }
+      const explanationText = `"${item.word}" ${item.ipa ? `(${item.ipa})` : ''}: ${item.meaning}.`;
 
       return {
         id: idx + 1,
@@ -417,14 +402,14 @@ Trả về DUY NHẤT 1 mảng JSON các object theo đúng thứ tự (không k
         word: item.word,
         meaning: item.meaning,
         ipa: item.ipa || "",
-        example: exampleText,
+        example: "",
         is_grammar: isGrammar,
         type: questionType,
         question: questionTitle,
         options: allOptions,
         correct_index: correctOptionIdx,
         correct_answer: correctAnswer,
-        explanation: explanationParts.join(' ')
+        explanation: explanationText
       };
     });
   },
@@ -466,9 +451,8 @@ Hãy tìm kiếm, nhận diện và trích xuất TOÀN BỘ các từ vựng ti
   {
     "word": "từ hoặc thuật ngữ tiếng Anh gốc (bắt buộc)",
     "meaning": "nghĩa tiếng Việt chính xác và ngắn gọn (bắt buộc)",
-    "ipa": "phiên âm quốc tế IPA chuẩn dạng /.../ (nếu không có thì tự suy luận chuẩn)",
-    "example": "câu ví dụ tiếng Anh tự nhiên chứa từ đó (nếu trong tài liệu có sẵn thì lấy, nếu không thì tự đặt 1 câu)",
-    "definition": "định nghĩa bằng tiếng Anh (nếu là thuật ngữ chuyên ngành hoặc thuật ngữ định nghĩa)",
+    "ipa": "phiên âm quốc tế IPA chuẩn Anh-Anh (UK) dạng /.../",
+    "definition": "định nghĩa bằng tiếng Anh (chỉ điền nếu tài liệu có định nghĩa thuật ngữ chuyên ngành)",
     "is_grammar": false
   }
 ]`;
@@ -478,7 +462,7 @@ Hãy tìm kiếm, nhận diện và trích xuất TOÀN BỘ các từ vựng ti
 ${truncatedText}
 ----------------------------------------
 ${customInstruction ? `Yêu cầu thêm từ người dùng: ${customInstruction}\n` : ''}
-Hãy trích xuất danh sách từ vựng/thuật ngữ đầy đủ nhất có thể và trả về đúng mảng JSON.`;
+Hãy trích xuất danh sách từ vựng/thuật ngữ đầy đủ nhất có thể và trả về đúng mảng JSON (không tạo câu ví dụ).`;
 
     const responseText = await this.generateContent(userPrompt, systemPrompt);
     const cleanJson = responseText.replace(/```json/gi, '').replace(/```/gi, '').trim();
@@ -491,7 +475,7 @@ Hãy trích xuất danh sách từ vựng/thuật ngữ đầy đủ nhất có 
           word: String(item.word || '').trim(),
           meaning: String(item.meaning || '').trim(),
           ipa: String(item.ipa || '').trim(),
-          example: String(item.example || '').trim(),
+          example: "",
           definition: String(item.definition || '').trim(),
           is_grammar: Boolean(item.is_grammar)
         })).filter(item => item.word.length > 0);

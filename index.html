@@ -635,6 +635,7 @@
               type="text" 
               id="input-vocab-word" 
               placeholder="Ví dụ: ubiquitous, perseverance, used to..." 
+              onblur="App.autoLookupCreateVocabIpa()"
               required
               class="flex-1 px-3.5 py-2.5 bg-surface-container-low border border-outline-variant/40 rounded-xl font-bold text-primary focus:outline-none focus:border-primary text-xs"
             />
@@ -643,10 +644,10 @@
               id="btn-ai-enrich-create"
               onclick="App.autoEnrichCreateVocab()" 
               class="bg-gradient-to-r from-primary to-primary-container text-on-primary px-3.5 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift shrink-0"
-              title="Dùng AI để tự tra IPA và câu ví dụ"
+              title="Tra phiên âm IPA chuẩn Anh-Anh (UK) miễn phí từ từ điển"
             >
-              <span class="material-symbols-outlined text-sm">auto_awesome</span>
-              <span>AI Điền</span>
+              <span class="material-symbols-outlined text-sm">menu_book</span>
+              <span>Tra IPA UK</span>
             </button>
           </div>
         </div>
@@ -663,23 +664,13 @@
         </div>
 
         <div>
-          <label class="block font-bold text-on-surface mb-1">Phiên Âm IPA (Tùy chọn)</label>
+          <label class="block font-bold text-on-surface mb-1">Phiên Âm IPA Chuẩn UK (Tự động điền)</label>
           <input 
             type="text" 
             id="input-vocab-ipa" 
-            placeholder="Ví dụ: /juːˈbɪk.wə.təs/" 
+            placeholder="Tự động tra chuẩn Anh-Anh (vd: /juːˈbɪk.wɪ.təs/)" 
             class="w-full px-3.5 py-2.5 bg-surface-container-low border border-outline-variant/40 rounded-xl font-mono focus:outline-none focus:border-primary text-xs text-outline"
           />
-        </div>
-
-        <div id="wrapper-vocab-example">
-          <label class="block font-bold text-on-surface mb-1">Câu Ví Dụ Tiếng Anh (Tùy chọn)</label>
-          <textarea 
-            id="input-vocab-example" 
-            rows="2"
-            placeholder="Ví dụ: Using renewable energy is essential for sustainable development." 
-            class="w-full px-3.5 py-2 bg-surface-container-low border border-outline-variant/40 rounded-xl focus:outline-none focus:border-primary text-xs font-normal"
-          ></textarea>
         </div>
 
         <div id="wrapper-vocab-definition" class="hidden">
@@ -741,6 +732,7 @@
               type="text" 
               id="input-edit-vocab-word" 
               placeholder="Ví dụ: ubiquitous..." 
+              onblur="App.autoLookupEditVocabIpa()"
               required
               class="flex-1 px-3.5 py-2.5 bg-surface-container-low border border-outline-variant/40 rounded-xl font-bold text-primary focus:outline-none focus:border-primary text-xs"
             />
@@ -749,10 +741,10 @@
               id="btn-ai-enrich-edit"
               onclick="App.autoEnrichEditVocab()" 
               class="bg-gradient-to-r from-primary to-primary-container text-on-primary px-3.5 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 btn-press hover-lift shrink-0"
-              title="Dùng AI để cập nhật lại IPA"
+              title="Tra lại phiên âm IPA chuẩn Anh-Anh (UK) miễn phí từ từ điển"
             >
-              <span class="material-symbols-outlined text-sm">auto_awesome</span>
-              <span>AI Cập nhật</span>
+              <span class="material-symbols-outlined text-sm">menu_book</span>
+              <span>Tra IPA UK</span>
             </button>
           </div>
         </div>
@@ -769,23 +761,13 @@
         </div>
 
         <div>
-          <label class="block font-bold text-on-surface mb-1">Phiên Âm IPA</label>
+          <label class="block font-bold text-on-surface mb-1">Phiên Âm IPA Chuẩn UK</label>
           <input 
             type="text" 
             id="input-edit-vocab-ipa" 
-            placeholder="Ví dụ: /juːˈbɪk.wə.təs/" 
+            placeholder="Ví dụ: /juːˈbɪk.wɪ.təs/" 
             class="w-full px-3.5 py-2.5 bg-surface-container-low border border-outline-variant/40 rounded-xl font-mono focus:outline-none focus:border-primary text-xs text-outline"
           />
-        </div>
-
-        <div id="wrapper-edit-vocab-example">
-          <label class="block font-bold text-on-surface mb-1">Câu Ví Dụ Tiếng Anh (Tùy chọn)</label>
-          <textarea 
-            id="input-edit-vocab-example" 
-            rows="2"
-            placeholder="Ví dụ: Using renewable energy is essential for sustainable development." 
-            class="w-full px-3.5 py-2 bg-surface-container-low border border-outline-variant/40 rounded-xl focus:outline-none focus:border-primary text-xs font-normal"
-          ></textarea>
         </div>
 
         <div id="wrapper-edit-vocab-definition" class="hidden">
@@ -919,7 +901,7 @@
           <div class="w-6 h-6 border-2 border-primary border-t-transparent rounded-full animate-spin shrink-0"></div>
           <div>
             <p class="font-bold text-xs text-primary" id="import-ai-loading-text">Đang phân tích tài liệu bằng Gemini AI...</p>
-            <p class="text-[11px] text-outline">Vui lòng đợi giây lát, hệ thống đang bóc tách từ vựng, phiên âm và câu ví dụ.</p>
+            <p class="text-[11px] text-outline">Vui lòng đợi giây lát, hệ thống đang bóc tách từ vựng và tra phiên âm IPA chuẩn UK.</p>
           </div>
         </div>
 
@@ -945,7 +927,7 @@
                   <th class="p-2.5">Từ vựng (Word)</th>
                   <th class="p-2.5">Phiên âm (IPA)</th>
                   <th class="p-2.5">Nghĩa tiếng Việt</th>
-                  <th class="p-2.5">Ví dụ / Định nghĩa</th>
+                  <th class="p-2.5">Định nghĩa (HUST)</th>
                 </tr>
               </thead>
               <tbody id="import-ai-preview-tbody" class="divide-y divide-outline-variant/20"></tbody>
@@ -1147,6 +1129,6 @@
   </div>
 
   <!-- Main ES Module Script -->
-  <script type="module" src="./src/app.js?v=20261229_perm_gemini_fix"></script>
+  <script type="module" src="./src/app.js?v=20261229_uk_ipa_no_example"></script>
 </body>
 </html>

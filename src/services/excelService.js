@@ -93,30 +93,26 @@ export const ExcelService = {
     const sampleData = [
       {
         "Word (Từ vựng)": "ubiquitous",
-        "IPA (Phiên âm)": "/juːˈbɪk.wə.təs/",
+        "IPA (Phiên âm UK)": "/juːˈbɪk.wɪ.təs/",
         "Meaning (Nghĩa tiếng Việt)": "phổ biến, có mặt ở khắp mọi nơi",
-        "Example (Ví dụ)": "Smartphones have become ubiquitous in modern life.",
         "Is_Grammar (Ngữ pháp)": "Không"
       },
       {
         "Word (Từ vựng)": "perseverance",
-        "IPA (Phiên âm)": "/ˌpɜː.sɪˈvɪə.rəns/",
+        "IPA (Phiên âm UK)": "/ˌpɜː.sɪˈvɪə.rəns/",
         "Meaning (Nghĩa tiếng Việt)": "sự kiên trì, bền chí vượt khó",
-        "Example (Ví dụ)": "Success requires hard work and great perseverance.",
         "Is_Grammar (Ngữ pháp)": "Không"
       },
       {
         "Word (Từ vựng)": "breathtaking",
-        "IPA (Phiên âm)": "/ˈbreθˌteɪ.kɪŋ/",
+        "IPA (Phiên âm UK)": "/ˈbreθ.teɪ.kɪŋ/",
         "Meaning (Nghĩa tiếng Việt)": "đẹp ngoạn mục, đến nghẹt thở",
-        "Example (Ví dụ)": "The mountain view at sunrise was breathtaking.",
         "Is_Grammar (Ngữ pháp)": "Không"
       },
       {
         "Word (Từ vựng)": "Used to + V (bare)",
-        "IPA (Phiên âm)": "/juːst tuː/",
+        "IPA (Phiên âm UK)": "/juːst tuː/",
         "Meaning (Nghĩa tiếng Việt)": "Đã từng làm gì trong quá khứ (nay không còn)",
-        "Example (Ví dụ)": "I used to live in the countryside when I was a child.",
         "Is_Grammar (Ngữ pháp)": "Có"
       }
     ];
@@ -125,9 +121,8 @@ export const ExcelService = {
     // Set column widths
     worksheet['!cols'] = [
       { wch: 22 },
-      { wch: 20 },
-      { wch: 35 },
-      { wch: 55 },
+      { wch: 22 },
+      { wch: 40 },
       { wch: 15 }
     ];
 
@@ -148,7 +143,6 @@ export const ExcelService = {
       "Từ vựng / Cụm từ": v.word,
       "Phiên âm IPA": v.ipa || "",
       "Nghĩa tiếng Việt": v.meaning,
-      "Câu ví dụ minh họa": v.example || "",
       "Loại": v.is_grammar ? "Cấu trúc Ngữ pháp" : "Từ vựng",
       "Ngày tạo": v.created_at ? new Date(v.created_at).toLocaleDateString('vi-VN') : ""
     }));
@@ -157,9 +151,8 @@ export const ExcelService = {
     worksheet['!cols'] = [
       { wch: 6 },
       { wch: 24 },
-      { wch: 20 },
-      { wch: 35 },
-      { wch: 55 },
+      { wch: 22 },
+      { wch: 40 },
       { wch: 18 },
       { wch: 14 }
     ];
